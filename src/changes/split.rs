@@ -38,8 +38,8 @@ use crate::tags::{Repeat, TagsRef};
 use buffa::Message as _;
 use memmap2::Mmap;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap as HashMap;
 use serde::Serialize;
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -128,6 +128,41 @@ impl ShardLayout {
                     }
                 }
             }
+        }
+    }
+
+    /// [`shard`](Self::shard) for a hot loop: a k-d tree flattened into an
+    /// array, each step picking a child by index rather than by a branch.
+    fn locator(&self) -> Locator<'_> {
+        let Self::Tree { root } = self else {
+            return Locator::Layout(self);
+        };
+        fn flatten(node: &KdNode, nodes: &mut Vec<FlatSplit>) -> u32 {
+            match node {
+                KdNode::Leaf(shard) => FLAT_LEAF | u32::from(*shard),
+                KdNode::Split {
+                    vertical,
+                    at,
+                    low,
+                    high,
+                } => {
+                    let index = nodes.len();
+                    nodes.push(FlatSplit {
+                        vertical: *vertical,
+                        at: *at,
+                        children: [0, 0],
+                    });
+                    let low = flatten(low, nodes);
+                    let high = flatten(high, nodes);
+                    nodes[index].children = [low, high];
+                    index as u32
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        match flatten(root, &mut nodes) {
+            leaf if leaf & FLAT_LEAF != 0 => Locator::One((leaf & !FLAT_LEAF) as u16),
+            _ => Locator::Flat(nodes),
         }
     }
 
@@ -258,6 +293,45 @@ impl ShardLayout {
         let mut next = 0;
         let root = build(&mut cells, shards.max(1), &mut next);
         Self::Tree { root }
+    }
+}
+
+const FLAT_LEAF: u32 = 1 << 31;
+
+struct FlatSplit {
+    vertical: bool,
+    at: i32,
+    /// West or south of `at`, then the rest: a split's index, or a shard
+    /// with [`FLAT_LEAF`] set.
+    children: [u32; 2],
+}
+
+/// Finds the shard of a location, as [`ShardLayout::shard`] does.
+enum Locator<'a> {
+    Layout(&'a ShardLayout),
+    One(u16),
+    Flat(Vec<FlatSplit>),
+}
+
+impl Locator<'_> {
+    #[inline]
+    fn shard(&self, lat: i32, lon: i32) -> u16 {
+        match self {
+            Self::Layout(layout) => layout.shard(lat, lon),
+            Self::One(shard) => *shard,
+            Self::Flat(nodes) => {
+                let mut index = 0usize;
+                loop {
+                    let node = &nodes[index];
+                    let value = if node.vertical { lon } else { lat };
+                    let child = node.children[usize::from(value >= node.at)];
+                    if child & FLAT_LEAF != 0 {
+                        return (child & !FLAT_LEAF) as u16;
+                    }
+                    index = child as usize;
+                }
+            }
+        }
     }
 }
 
@@ -411,11 +485,12 @@ impl NodeMap {
         let entries = &self.entries[low..high];
         // The first entry is at offset 0, so some entry covers the id.
         let at = if entries.len() <= 16 {
-            let mut at = 0;
-            while at + 1 < entries.len() && entries[at + 1] >> 8 <= offset {
-                at += 1;
-            }
-            at
+            // Entries are in offset order: the covering one is the last at
+            // or before the id, counted without a branch per entry.
+            entries[1..]
+                .iter()
+                .map(|entry| usize::from(entry >> 8 <= offset))
+                .sum::<usize>()
         } else {
             entries.partition_point(|entry| entry >> 8 <= offset) - 1
         };
@@ -759,6 +834,7 @@ pub fn split_pbf(
         return Err(format!("{shards} shards: a split makes 1 to {MAX_SHARDS}"));
     }
     let layout = &options.layout;
+    let locator = &layout.locator();
     let compression = options.compression;
     let start = Instant::now();
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -867,7 +943,7 @@ pub fn split_pbf(
                         |node, _, _| {
                             kinds[0] = true;
                             out.nodes += 1;
-                            let shard = layout.shard(node.decimicro_lat, node.decimicro_lon);
+                            let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
                             if out.runs.last().is_none_or(|last| last.1 != shard) {
                                 out.runs.push((node.id, shard));
                             }
@@ -1209,7 +1285,7 @@ pub fn split_pbf(
             for block in &blocks {
                 for group in block.each_group() {
                     for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
-                        let shard = layout.shard(node.decimicro_lat, node.decimicro_lon);
+                        let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
                         let mut position = *at.get_or_insert_with(|| {
                             needs_ref.partition_point(|(id, _)| *id < node.id)
                         });
@@ -1541,7 +1617,7 @@ pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)
     let counts: Vec<HashMap<(i32, i32), u64>> = blobs
         .par_iter()
         .map(|location| -> Result<HashMap<(i32, i32), u64>, String> {
-            let mut cells = HashMap::new();
+            let mut cells = HashMap::default();
             let bytes = read_block(map, location)?;
             let block = Block::decode(&bytes)?;
             let mut pairs = Vec::new();
@@ -1564,7 +1640,7 @@ pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)
             Ok(cells)
         })
         .collect::<Result<_, _>>()?;
-    let mut total: HashMap<(i32, i32), u64> = HashMap::new();
+    let mut total: HashMap<(i32, i32), u64> = HashMap::default();
     for cells in counts {
         for (cell, count) in cells {
             *total.entry(cell).or_insert(0) += count;
@@ -1600,6 +1676,37 @@ mod tests {
         ids.extend((0..2_000).map(|i| (3 << 20) + i * 97));
         for id in ids {
             assert_eq!(cursor.get(id), plain(id), "id {id}");
+        }
+    }
+
+    #[test]
+    fn the_flat_locator_matches_the_layout() {
+        let mut state = 7u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let histogram: Vec<(i32, i32, u64)> = (0..2_000)
+            .map(|_| {
+                let (lat, lon, count) = (next() % 40, next() % 60, next() % 1_000);
+                let centre = |cell: u64| (cell as i64 * CELL + CELL / 2) as i32;
+                (centre(lat) + 470_000_000, centre(lon) + 50_000_000, count)
+            })
+            .collect();
+        for shards in [1, 2, 3, 16, 64] {
+            let layout = ShardLayout::balanced(&histogram, shards);
+            let locator = layout.locator();
+            for _ in 0..20_000 {
+                let lat = (next() % 1_800_000_000) as i32 - 900_000_000;
+                let lon = (next() % 3_600_000_000) as i64 - 1_800_000_000;
+                let lon = lon as i32;
+                assert_eq!(locator.shard(lat, lon), layout.shard(lat, lon));
+                // On a cut.
+                let near = 470_000_000 + (next() % 40) as i32 * CELL as i32;
+                assert_eq!(locator.shard(near, near), layout.shard(near, near));
+            }
         }
     }
 
