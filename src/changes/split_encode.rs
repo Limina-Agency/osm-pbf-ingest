@@ -1,0 +1,699 @@
+//! Shard blocks encoded straight from decoded input blocks.
+//!
+//! The splitter used to turn every object into an owned [`OsmObject`], clone
+//! it for each shard, and encode the shard blocks with
+//! [`encode_block`](crate::pbf_writer::encode_block). This writes the same
+//! bytes without the owned objects: each shard has a [`ShardEncoder`] that
+//! appends an object's protobuf encoding as it comes, interning its strings
+//! (borrowed from the input blocks of the window) as `encode_block` does, so
+//! the string tables, the blocks and the frames come out byte for byte the
+//! same. The tests at the bottom check that against `encode_block`.
+//!
+//! [`OsmObject`]: super::OsmObject
+
+use super::split::SplitCompression;
+use crate::RelationMemberType;
+use crate::blob_index::BlobLocation;
+use crate::osm_block::proto::OSMPBF::__buffa::view::BlobView;
+use crate::osm_block::proto::OSMPBF::__buffa::view::oneof::blob::Data as BlobDataView;
+use crate::pbf_writer::OBJECTS_PER_BLOCK;
+use crate::tags::Repeat;
+use buffa::MessageView as _;
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use rustc_hash::FxHashMap;
+use std::io::Write;
+
+#[inline]
+fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        buf.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    buf.push(value as u8);
+}
+
+#[inline]
+fn varint_len(value: u64) -> usize {
+    // 1 byte per 7 bits, at least one.
+    (64 - (value | 1).leading_zeros() as usize).div_ceil(7)
+}
+
+#[inline]
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+/// `int32` and `int64` fields: negative values take ten bytes, as protobuf
+/// sign-extends them.
+#[inline]
+fn int_varint(value: i64) -> u64 {
+    value as u64
+}
+
+/// A length-delimited field: tag, length, bytes.
+#[inline]
+fn put_bytes_field(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+    buf.push(tag);
+    put_varint(buf, bytes.len() as u64);
+    buf.extend_from_slice(bytes);
+}
+
+/// A packed field whose values are already encoded in `bytes`; skipped when
+/// empty, as buffa skips an empty list.
+#[inline]
+fn put_packed(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
+    if !bytes.is_empty() {
+        put_bytes_field(buf, tag, bytes);
+    }
+}
+
+/// Puts `pairs` into `out` as [`Tags`](crate::Tags) would hold them: sorted
+/// by key, a repeated key keeping its first value, or its last for
+/// [`Repeat::LastWins`].
+pub(super) fn normalize_tags<'s>(
+    pairs: &[(&'s str, &'s str)],
+    repeat: Repeat,
+    out: &mut Vec<(&'s str, &'s str)>,
+) {
+    out.clear();
+    match repeat {
+        Repeat::FirstWins => out.extend_from_slice(pairs),
+        Repeat::LastWins => out.extend(pairs.iter().rev().copied()),
+    }
+    if out.len() > 1 {
+        // Stable, as `Tags` sorts: a repeated key's pairs stay in order.
+        out.sort_by(|a, b| a.0.cmp(b.0));
+        out.dedup_by(|later, earlier| later.0 == earlier.0);
+    }
+}
+
+/// A block's string table, encoded as it grows. Index 0 is the empty
+/// string the format reserves; as in `encode_block`, an empty tag value
+/// still gets an entry of its own.
+struct Strings<'s> {
+    lookup: FxHashMap<&'s str, u32>,
+    encoded: Vec<u8>,
+    count: u32,
+}
+
+impl<'s> Strings<'s> {
+    fn new() -> Self {
+        let mut strings = Self {
+            lookup: FxHashMap::default(),
+            encoded: Vec::new(),
+            count: 0,
+        };
+        strings.clear();
+        strings
+    }
+
+    fn clear(&mut self) {
+        self.lookup.clear();
+        self.encoded.clear();
+        put_bytes_field(&mut self.encoded, 0x0A, b"");
+        self.count = 1;
+    }
+
+    #[inline]
+    fn intern(&mut self, value: &'s str) -> u32 {
+        if let Some(&index) = self.lookup.get(value) {
+            return index;
+        }
+        let index = self.count;
+        self.count += 1;
+        put_bytes_field(&mut self.encoded, 0x0A, value.as_bytes());
+        self.lookup.insert(value, index);
+        index
+    }
+}
+
+/// What a [`ShardEncoder`] holds: every block of one shard holds one kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Nodes,
+    Ways,
+    Relations,
+}
+
+/// One relation member, its role borrowed from the input block.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Member<'s> {
+    pub member_type: RelationMemberType,
+    pub id: i64,
+    pub role: &'s str,
+}
+
+/// Deflates block payloads and frames them as `OSMData` blobs, reusing one
+/// zlib state from block to block.
+pub(super) struct Framer {
+    compression: SplitCompression,
+    encoder: Option<ZlibEncoder<Vec<u8>>>,
+}
+
+impl Framer {
+    pub(super) fn new(compression: SplitCompression) -> Self {
+        Self {
+            compression,
+            encoder: None,
+        }
+    }
+
+    /// The frame of one block: what `split::frame` made of it.
+    pub(super) fn frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let raw_size = i32::try_from(payload.len()).map_err(|_| "block too large".to_string())?;
+        // Blob: the data field (1 raw, 3 zlib), then raw_size (2), in the
+        // order buffa writes them.
+        let (tag, data) = match self.compression {
+            SplitCompression::Raw => (0x0A, None),
+            SplitCompression::Zlib(level) => {
+                let encoder = self
+                    .encoder
+                    .get_or_insert_with(|| ZlibEncoder::new(Vec::new(), Compression::new(level)));
+                encoder
+                    .write_all(payload)
+                    .map_err(|error| error.to_string())?;
+                let compressed = encoder
+                    .reset(Vec::with_capacity(payload.len() / 2))
+                    .map_err(|error| error.to_string())?;
+                (0x1A, Some(compressed))
+            }
+        };
+        let data: &[u8] = data.as_deref().unwrap_or(payload);
+        let blob_len = 1
+            + varint_len(data.len() as u64)
+            + data.len()
+            + 1
+            + varint_len(int_varint(i64::from(raw_size)));
+        let blob_len_i32 = i32::try_from(blob_len).map_err(|_| "blob too large".to_string())?;
+        // BlobHeader: type (1), datasize (3).
+        let type_name = b"OSMData";
+        let header_len =
+            1 + 1 + type_name.len() + 1 + varint_len(int_varint(i64::from(blob_len_i32)));
+        let mut out = Vec::with_capacity(4 + header_len + blob_len);
+        out.extend_from_slice(&(header_len as u32).to_be_bytes());
+        put_bytes_field(&mut out, 0x0A, type_name);
+        out.push(0x18);
+        put_varint(&mut out, int_varint(i64::from(blob_len_i32)));
+        put_bytes_field(&mut out, tag, data);
+        out.push(0x10);
+        put_varint(&mut out, int_varint(i64::from(raw_size)));
+        Ok(out)
+    }
+}
+
+/// Builds one shard's blocks of one kind, a block at a time, and frames
+/// each block as it fills: the frames `split::frames` made of the same
+/// objects.
+pub(super) struct ShardEncoder<'s> {
+    kind: Kind,
+    strings: Strings<'s>,
+    count: usize,
+    // Dense nodes: each packed list, encoded, and the previous values.
+    ids: Vec<u8>,
+    lats: Vec<u8>,
+    lons: Vec<u8>,
+    keys_vals: Vec<u8>,
+    last: (i64, i64, i64),
+    // Ways and relations: the group's encoded members.
+    body: Vec<u8>,
+    message: Vec<u8>,
+    keys: Vec<u8>,
+    vals: Vec<u8>,
+    roles: Vec<u8>,
+    payload: Vec<u8>,
+    frames: Vec<Vec<u8>>,
+    pub written: u64,
+}
+
+impl<'s> ShardEncoder<'s> {
+    pub(super) fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            strings: Strings::new(),
+            count: 0,
+            ids: Vec::new(),
+            lats: Vec::new(),
+            lons: Vec::new(),
+            keys_vals: Vec::new(),
+            last: (0, 0, 0),
+            body: Vec::new(),
+            message: Vec::new(),
+            keys: Vec::new(),
+            vals: Vec::new(),
+            roles: Vec::new(),
+            payload: Vec::new(),
+            frames: Vec::new(),
+            written: 0,
+        }
+    }
+
+    /// A node, its `tags` already normalized.
+    pub(super) fn node(
+        &mut self,
+        framer: &mut Framer,
+        id: i64,
+        lat: i32,
+        lon: i32,
+        tags: &[(&'s str, &'s str)],
+    ) -> Result<(), String> {
+        debug_assert_eq!(self.kind, Kind::Nodes);
+        let (lat, lon) = (i64::from(lat), i64::from(lon));
+        put_varint(&mut self.ids, zigzag(id.wrapping_sub(self.last.0)));
+        put_varint(&mut self.lats, zigzag(lat - self.last.1));
+        put_varint(&mut self.lons, zigzag(lon - self.last.2));
+        self.last = (id, lat, lon);
+        for (key, value) in tags {
+            let key = self.strings.intern(key);
+            put_varint(&mut self.keys_vals, int_varint(i64::from(key as i32)));
+            let value = self.strings.intern(value);
+            put_varint(&mut self.keys_vals, int_varint(i64::from(value as i32)));
+        }
+        self.keys_vals.push(0);
+        self.added(framer)
+    }
+
+    /// Interns `tags` key, value, key, value… as `encode_group` does, and
+    /// encodes the keys and the values as packed lists.
+    fn tags(&mut self, tags: &[(&'s str, &'s str)]) {
+        self.keys.clear();
+        self.vals.clear();
+        for (key, value) in tags {
+            let key = self.strings.intern(key);
+            put_varint(&mut self.keys, u64::from(key));
+            let value = self.strings.intern(value);
+            put_varint(&mut self.vals, u64::from(value));
+        }
+    }
+
+    /// A way, its `tags` already normalized and its node refs already
+    /// encoded by [`encode_refs`].
+    pub(super) fn way(
+        &mut self,
+        framer: &mut Framer,
+        id: i64,
+        tags: &[(&'s str, &'s str)],
+        refs: &[u8],
+    ) -> Result<(), String> {
+        debug_assert_eq!(self.kind, Kind::Ways);
+        self.tags(tags);
+        let message = &mut self.message;
+        message.clear();
+        message.push(0x08);
+        put_varint(message, int_varint(id));
+        put_packed(message, 0x12, &self.keys);
+        put_packed(message, 0x1A, &self.vals);
+        put_packed(message, 0x42, refs);
+        put_bytes_field(&mut self.body, 0x1A, message);
+        self.added(framer)
+    }
+
+    /// A relation, its `tags` already normalized.
+    pub(super) fn relation(
+        &mut self,
+        framer: &mut Framer,
+        id: i64,
+        tags: &[(&'s str, &'s str)],
+        members: &[Member<'s>],
+        memids: &mut Vec<u8>,
+        types: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        debug_assert_eq!(self.kind, Kind::Relations);
+        self.tags(tags);
+        self.roles.clear();
+        memids.clear();
+        types.clear();
+        let mut previous = 0i64;
+        for member in members {
+            let role = self.strings.intern(member.role);
+            put_varint(&mut self.roles, int_varint(i64::from(role as i32)));
+            put_varint(memids, zigzag(member.id.wrapping_sub(previous)));
+            previous = member.id;
+            types.push(match member.member_type {
+                RelationMemberType::Node => 0,
+                RelationMemberType::Way => 1,
+                RelationMemberType::Relation => 2,
+            });
+        }
+        let message = &mut self.message;
+        message.clear();
+        message.push(0x08);
+        put_varint(message, int_varint(id));
+        put_packed(message, 0x12, &self.keys);
+        put_packed(message, 0x1A, &self.vals);
+        put_packed(message, 0x42, &self.roles);
+        put_packed(message, 0x4A, memids);
+        put_packed(message, 0x52, types);
+        put_bytes_field(&mut self.body, 0x22, message);
+        self.added(framer)
+    }
+
+    #[inline]
+    fn added(&mut self, framer: &mut Framer) -> Result<(), String> {
+        self.count += 1;
+        self.written += 1;
+        if self.count == OBJECTS_PER_BLOCK {
+            self.flush(framer)?;
+        }
+        Ok(())
+    }
+
+    /// Frames the block so far, if it holds anything.
+    pub(super) fn flush(&mut self, framer: &mut Framer) -> Result<(), String> {
+        if self.count == 0 {
+            return Ok(());
+        }
+        let payload = &mut self.payload;
+        payload.clear();
+        put_bytes_field(payload, 0x0A, &self.strings.encoded);
+        match self.kind {
+            Kind::Nodes => {
+                let dense_len = [&self.ids, &self.lats, &self.lons, &self.keys_vals]
+                    .iter()
+                    .filter(|list| !list.is_empty())
+                    .map(|list| 1 + varint_len(list.len() as u64) + list.len())
+                    .sum::<usize>();
+                let group_len = 1 + varint_len(dense_len as u64) + dense_len;
+                payload.push(0x12);
+                put_varint(payload, group_len as u64);
+                payload.push(0x12);
+                put_varint(payload, dense_len as u64);
+                put_packed(payload, 0x0A, &self.ids);
+                put_packed(payload, 0x42, &self.lats);
+                put_packed(payload, 0x4A, &self.lons);
+                put_packed(payload, 0x52, &self.keys_vals);
+                self.ids.clear();
+                self.lats.clear();
+                self.lons.clear();
+                self.keys_vals.clear();
+                self.last = (0, 0, 0);
+            }
+            Kind::Ways | Kind::Relations => {
+                put_bytes_field(payload, 0x12, &self.body);
+                self.body.clear();
+            }
+        }
+        self.frames.push(framer.frame(payload)?);
+        self.strings.clear();
+        self.count = 0;
+        Ok(())
+    }
+
+    /// The frames so far, the last block flushed.
+    pub(super) fn finish(&mut self, framer: &mut Framer) -> Result<Vec<Vec<u8>>, String> {
+        self.flush(framer)?;
+        Ok(std::mem::take(&mut self.frames))
+    }
+}
+
+/// A way's node refs as the packed `refs` list: deltas, zigzag-encoded.
+pub(super) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
+    out.clear();
+    let mut previous = 0i64;
+    for &id in node_ids {
+        put_varint(out, zigzag(id.wrapping_sub(previous)));
+        previous = id;
+    }
+}
+
+/// One blob's `PrimitiveBlock` bytes, inflated when compressed: what
+/// `base::read_block` returns, without copying the compressed bytes first
+/// and inflating straight into a buffer of the declared size.
+pub(super) fn read_block(
+    map: &[u8],
+    location: &BlobLocation,
+    inflater: &mut flate2::Decompress,
+) -> Result<Vec<u8>, String> {
+    let payload = super::base::payload(map, location)?;
+    let blob = BlobView::decode_view(payload)
+        .map_err(|error| format!("blob {}: {error}", location.index))?;
+    match blob.data {
+        Some(BlobDataView::Raw(raw)) => Ok(raw.to_vec()),
+        Some(BlobDataView::ZlibData(data)) => {
+            let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+            let mut out = Vec::with_capacity(
+                expected.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1,
+            );
+            inflater.reset(true);
+            loop {
+                let (read, wrote) = (inflater.total_in(), inflater.total_out());
+                let status = inflater
+                    .decompress_vec(
+                        &data[read as usize..],
+                        &mut out,
+                        flate2::FlushDecompress::Finish,
+                    )
+                    .map_err(|error| format!("blob {}: {error}", location.index))?;
+                if status == flate2::Status::StreamEnd {
+                    break;
+                }
+                if out.len() == out.capacity() {
+                    out.reserve(out.capacity().max(1 << 16));
+                } else if inflater.total_in() == read && inflater.total_out() == wrote {
+                    return Err(format!("blob {}: corrupt deflate stream", location.index));
+                }
+            }
+            Ok(out)
+        }
+        None => Err(format!(
+            "blob at offset {} has no data in a supported compression",
+            location.payload_offset
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::changes::{OsmNode, OsmObject, OsmRelation, OsmWay};
+    use crate::pbf_writer::encode_block;
+    use crate::tags::TagsRef;
+    use crate::{NormalizedRelationMember, Tags};
+
+    fn tags_of<'a>(
+        pairs: &[(&'a str, &'a str)],
+        repeat: Repeat,
+    ) -> (Tags, Vec<(&'a str, &'a str)>) {
+        let owned = TagsRef::new(pairs, repeat).to_tags();
+        let mut normalized = Vec::new();
+        normalize_tags(pairs, repeat, &mut normalized);
+        (owned, normalized)
+    }
+
+    #[test]
+    fn normalized_tags_match_owned_tags() {
+        let cases: &[&[(&str, &str)]] = &[
+            &[],
+            &[("b", "1"), ("a", "2"), ("b", "3"), ("", "x"), ("a", "")],
+            &[("name", "A"), ("highway", "primary"), ("name", "B")],
+        ];
+        for pairs in cases {
+            for repeat in [Repeat::FirstWins, Repeat::LastWins] {
+                let (owned, normalized) = tags_of(pairs, repeat);
+                assert!(owned.iter().eq(normalized.iter().copied()), "{pairs:?}");
+            }
+        }
+    }
+
+    /// id, lat, lon, tags, way nodes, relation members.
+    type Sample = (
+        i64,
+        i32,
+        i32,
+        Vec<(String, String)>,
+        Vec<i64>,
+        Vec<(u8, i64, String)>,
+    );
+
+    /// A deterministic mix of objects with shared, repeated, empty and
+    /// unusual strings, negative deltas and big ids.
+    fn sample(kind: Kind, n: usize) -> Vec<Sample> {
+        let mut state = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let words = [
+            "",
+            "highway",
+            "name",
+            "residential",
+            "ü",
+            "a:b",
+            "x",
+            "outer",
+            "inner",
+            "1",
+        ];
+        let mut id = 1i64;
+        (0..n)
+            .map(|_| {
+                id += (next() % 1000) as i64 - 100;
+                let tags = (0..next() % 4)
+                    .map(|_| {
+                        (
+                            words[(next() % 10) as usize].to_string(),
+                            words[(next() % 10) as usize].to_string(),
+                        )
+                    })
+                    .collect();
+                let refs = if kind == Kind::Ways {
+                    (0..1 + next() % 6)
+                        .map(|_| (next() % 13_000_000_000) as i64)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let members = if kind == Kind::Relations {
+                    (0..next() % 5)
+                        .map(|_| {
+                            (
+                                (next() % 3) as u8,
+                                (next() % 1_000_000_000) as i64,
+                                words[(next() % 10) as usize].to_string(),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let lat = (next() % 1_800_000_000) as i32 - 900_000_000;
+                let lon = (next() % 2_000_000_000) as i32 - 1_000_000_000;
+                (id, lat, lon, tags, refs, members)
+            })
+            .collect()
+    }
+
+    fn check(kind: Kind, n: usize, compression: SplitCompression) {
+        let objects = sample(kind, n);
+        // The old way: owned objects, encode_block, split::frame.
+        let owned: Vec<OsmObject> = objects
+            .iter()
+            .map(|(id, lat, lon, tags, refs, members)| {
+                let pairs: Vec<(&str, &str)> =
+                    tags.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+                let repeat = if kind == Kind::Nodes {
+                    Repeat::LastWins
+                } else {
+                    Repeat::FirstWins
+                };
+                let tags = TagsRef::new(&pairs, repeat).to_tags();
+                match kind {
+                    Kind::Nodes => OsmObject::Node(OsmNode {
+                        id: *id,
+                        version: 0,
+                        decimicro_lat: *lat,
+                        decimicro_lon: *lon,
+                        tags,
+                    }),
+                    Kind::Ways => OsmObject::Way(OsmWay {
+                        id: *id,
+                        version: 0,
+                        node_ids: refs.clone(),
+                        tags,
+                    }),
+                    Kind::Relations => OsmObject::Relation(OsmRelation {
+                        id: *id,
+                        version: 0,
+                        members: members
+                            .iter()
+                            .map(|(t, id, role)| NormalizedRelationMember {
+                                member_type: match t {
+                                    0 => RelationMemberType::Node,
+                                    1 => RelationMemberType::Way,
+                                    _ => RelationMemberType::Relation,
+                                },
+                                member_id: *id,
+                                role: role.clone(),
+                            })
+                            .collect(),
+                        tags,
+                    }),
+                }
+            })
+            .collect();
+        let refs: Vec<&OsmObject> = owned.iter().collect();
+        let old: Vec<Vec<u8>> = refs
+            .chunks(OBJECTS_PER_BLOCK)
+            .map(|chunk| super::super::split::frame(&encode_block(chunk), compression).unwrap())
+            .collect();
+
+        // The new way.
+        let mut framer = Framer::new(compression);
+        let mut encoder = ShardEncoder::new(kind);
+        let mut normalized = Vec::new();
+        let mut packed = Vec::new();
+        let (mut memids, mut types) = (Vec::new(), Vec::new());
+        for (id, lat, lon, tags, node_ids, members) in &objects {
+            let pairs: Vec<(&str, &str)> =
+                tags.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            match kind {
+                Kind::Nodes => {
+                    normalize_tags(&pairs, Repeat::LastWins, &mut normalized);
+                    encoder
+                        .node(&mut framer, *id, *lat, *lon, &normalized)
+                        .unwrap();
+                }
+                Kind::Ways => {
+                    normalize_tags(&pairs, Repeat::FirstWins, &mut normalized);
+                    encode_refs(node_ids, &mut packed);
+                    encoder.way(&mut framer, *id, &normalized, &packed).unwrap();
+                }
+                Kind::Relations => {
+                    normalize_tags(&pairs, Repeat::FirstWins, &mut normalized);
+                    let members: Vec<Member<'_>> = members
+                        .iter()
+                        .map(|(t, id, role)| Member {
+                            member_type: match t {
+                                0 => RelationMemberType::Node,
+                                1 => RelationMemberType::Way,
+                                _ => RelationMemberType::Relation,
+                            },
+                            id: *id,
+                            role,
+                        })
+                        .collect();
+                    encoder
+                        .relation(
+                            &mut framer,
+                            *id,
+                            &normalized,
+                            &members,
+                            &mut memids,
+                            &mut types,
+                        )
+                        .unwrap();
+                }
+            }
+        }
+        let new = encoder.finish(&mut framer).unwrap();
+        assert_eq!(old.len(), new.len(), "{kind:?}");
+        for (index, (a, b)) in old.iter().zip(&new).enumerate() {
+            assert!(a == b, "{kind:?} {compression:?}: frame {index} differs");
+        }
+    }
+
+    #[test]
+    fn shard_blocks_match_encode_block() {
+        for compression in [
+            SplitCompression::Zlib(1),
+            SplitCompression::Zlib(6),
+            SplitCompression::Raw,
+        ] {
+            for kind in [Kind::Nodes, Kind::Ways, Kind::Relations] {
+                for n in [
+                    0,
+                    1,
+                    7,
+                    OBJECTS_PER_BLOCK,
+                    OBJECTS_PER_BLOCK + 1,
+                    2 * OBJECTS_PER_BLOCK + 123,
+                ] {
+                    check(kind, n, compression);
+                }
+            }
+        }
+    }
+}
