@@ -45,6 +45,7 @@ zerocopy = { version = "0.8", features = ["derive"] }
 osmpbfreader = "0.19"
 protobuf = "3"
 tempfile = "3.27.0"
+mimalloc = { version = "0.1", default-features = false }
 
 [lints.rust]
 dead_code = "warn"

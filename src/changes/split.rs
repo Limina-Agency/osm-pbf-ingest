@@ -317,9 +317,32 @@ pub struct ShardReport {
 struct NodeMap {
     starts: Vec<i64>,
     shards: Vec<u16>,
+    /// For each block of `1 << BUCKET_BITS` ids, the first run starting at
+    /// or after it, so a lookup searches a few runs instead of all of them.
+    buckets: Vec<u32>,
 }
 
+const BUCKET_BITS: u32 = 12;
+
 impl NodeMap {
+    fn new(starts: Vec<i64>, shards: Vec<u16>) -> Self {
+        let last = starts.last().map_or(0, |id| (*id).max(0) >> BUCKET_BITS) as usize;
+        let mut buckets = Vec::with_capacity(last + 2);
+        let mut run = 0usize;
+        for bucket in 0..=last + 1 {
+            let from = (bucket as i64) << BUCKET_BITS;
+            while run < starts.len() && starts[run] < from {
+                run += 1;
+            }
+            buckets.push(run as u32);
+        }
+        Self {
+            starts,
+            shards,
+            buckets,
+        }
+    }
+
     fn cursor(&self) -> MapCursor<'_> {
         MapCursor { map: self, at: 0 }
     }
@@ -338,7 +361,24 @@ impl MapCursor<'_> {
         {
             return Some(self.map.shards[at]);
         }
-        let index = starts.partition_point(|start| *start <= id);
+        if at + 1 < starts.len()
+            && starts[at + 1] <= id
+            && starts.get(at + 2).is_none_or(|next| id < *next)
+        {
+            self.at = at + 1;
+            return Some(self.map.shards[at + 1]);
+        }
+        let buckets = &self.map.buckets;
+        let bucket = (id.max(0) >> BUCKET_BITS) as usize;
+        let index = if bucket + 1 < buckets.len() {
+            // Runs starting in this bucket, and the one before it that may
+            // cover its first ids.
+            let low = buckets[bucket] as usize;
+            let high = buckets[bucket + 1] as usize;
+            low + starts[low..high].partition_point(|start| *start <= id)
+        } else {
+            starts.partition_point(|start| *start <= id)
+        };
         if index == 0 {
             return None;
         }
@@ -638,10 +678,7 @@ pub fn split_pbf(
         .collect();
     report.relations = relation_ids.len() as u64;
     report.area_relations = relation_area.iter().filter(|a| **a).count() as u64;
-    let node_map = NodeMap {
-        starts,
-        shards: run_shards,
-    };
+    let node_map = NodeMap::new(starts, run_shards);
     report.node_runs = node_map.starts.len();
     lap(&mut report, "nodes and relations: map");
 
@@ -655,7 +692,6 @@ pub fn split_pbf(
         WINDOW,
         |window| {
             let mut out: Vec<(u32, u64)> = Vec::new();
-            let mut crossing = 0u64;
             let mut ways = 0u64;
             let mut node_ids = Vec::new();
             let mut cursor = node_map.cursor();
@@ -665,6 +701,12 @@ pub fn split_pbf(
                 for group in block.groups() {
                     for way in group.ways.iter() {
                         ways += 1;
+                        // Only area relation member ways matter here; the
+                        // write pass counts the ways that cross.
+                        let first = area_ways.partition_point(|(w, _)| *w < way.id);
+                        if area_ways.get(first).is_none_or(|(w, _)| *w != way.id) {
+                            continue;
+                        }
                         block.way_node_ids(way, &mut node_ids);
                         let mut mask = 0u64;
                         for id in &node_ids {
@@ -672,10 +714,6 @@ pub fn split_pbf(
                                 mask |= bit(shard);
                             }
                         }
-                        if mask.count_ones() > 1 {
-                            crossing += 1;
-                        }
-                        let first = area_ways.partition_point(|(w, _)| *w < way.id);
                         for (_, relation) in
                             area_ways[first..].iter().take_while(|(w, _)| *w == way.id)
                         {
@@ -684,11 +722,10 @@ pub fn split_pbf(
                     }
                 }
             }
-            Ok((out, ways, crossing))
+            Ok((out, ways))
         },
-        |(out, ways, crossing)| {
+        |(out, ways)| {
             report.ways += ways;
-            report.ways_crossing += crossing;
             for (relation, mask) in out {
                 relation_masks[relation as usize] |= mask;
             }
@@ -717,6 +754,7 @@ pub fn split_pbf(
         written: Vec<u64>,
         extra: u64,
         for_relations: u64,
+        crossing: u64,
     }
     for_windows(
         &way_blobs,
@@ -730,6 +768,7 @@ pub fn split_pbf(
                 written: vec![0; shards],
                 extra: 0,
                 for_relations: 0,
+                crossing: 0,
             };
             let mut cursor = node_map.cursor();
             let mut node_shards: Vec<Option<u16>> = Vec::new();
@@ -752,6 +791,9 @@ pub fn split_pbf(
                         .iter()
                         .take_while(|(w, _)| *w == way.id)
                         .fold(0u64, |mask, (_, r)| mask | relation_masks_ref[*r as usize]);
+                    if touched.count_ones() > 1 {
+                        out.crossing += 1;
+                    }
                     let mask = touched | completes;
                     if mask == 0 {
                         continue;
@@ -798,6 +840,7 @@ pub fn split_pbf(
             }
             report.way_copies_extra += out.extra;
             report.way_copies_for_relations += out.for_relations;
+            report.ways_crossing += out.crossing;
             Ok(())
         },
     )?;
@@ -824,7 +867,9 @@ pub fn split_pbf(
         report.held = vec![
             (
                 "node map".into(),
-                size(node_map.starts.len(), 8) + size(node_map.shards.len(), 2),
+                size(node_map.starts.len(), 8)
+                    + size(node_map.shards.len(), 2)
+                    + size(node_map.buckets.len(), 4),
             ),
             ("foreign node needs".into(), size(needs.len(), 16)),
             (
@@ -1196,4 +1241,29 @@ pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)
             (centre(lat), centre(lon), count)
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_map_lookups_match_a_plain_search() {
+        // Runs spread over many buckets, some sharing one, some far apart.
+        let mut starts = vec![1, 2, 4_000, 4_095, 4_096, 9_000, 1 << 20, (1 << 20) + 5];
+        starts.extend((0..200).map(|i| (3 << 20) + i * 977));
+        let shards: Vec<u16> = (0..starts.len()).map(|i| (i % 7) as u16).collect();
+        let map = NodeMap::new(starts.clone(), shards.clone());
+        let plain = |id: i64| {
+            let index = starts.partition_point(|start| *start <= id);
+            (index > 0).then(|| shards[index - 1])
+        };
+        let mut cursor = map.cursor();
+        let mut ids: Vec<i64> = vec![0, 1, 3, 4_095, 4_096, 4_097, 8_191, 8_192, 1 << 21];
+        ids.extend((0..5_000).map(|i| (i * 7_919) % ((4 << 20) + 50_000)));
+        ids.extend((0..2_000).map(|i| (3 << 20) + i * 97));
+        for id in ids {
+            assert_eq!(cursor.get(id), plain(id), "id {id}");
+        }
+    }
 }

@@ -15,6 +15,9 @@ use osm_pbf_ingest::changes::{
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 fn hwm_kib() -> Option<u64> {
     std::fs::read_to_string("/proc/self/status")
         .ok()?
