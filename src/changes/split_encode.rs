@@ -95,7 +95,23 @@ struct Strings<'s> {
     lookup: FxHashMap<&'s str, u32>,
     encoded: Vec<u8>,
     count: u32,
+    /// The indexes of recently interned strings, by address: a string
+    /// borrowed from an input block's table has one address per table
+    /// entry, so most lookups skip hashing and comparing the text. An
+    /// address and a length name the same bytes for the window's life.
+    recent: Vec<Recent>,
+    generation: u32,
 }
+
+#[derive(Clone, Copy, Default)]
+struct Recent {
+    address: usize,
+    len: u32,
+    generation: u32,
+    index: u32,
+}
+
+const RECENT_BITS: u32 = 8;
 
 impl<'s> Strings<'s> {
     fn new() -> Self {
@@ -103,6 +119,8 @@ impl<'s> Strings<'s> {
             lookup: FxHashMap::default(),
             encoded: Vec::new(),
             count: 0,
+            recent: vec![Recent::default(); 1 << RECENT_BITS],
+            generation: 0,
         };
         strings.clear();
         strings
@@ -113,17 +131,40 @@ impl<'s> Strings<'s> {
         self.encoded.clear();
         put_bytes_field(&mut self.encoded, 0x0A, b"");
         self.count = 1;
+        // Generation 0 marks an empty slot.
+        self.generation += 1;
     }
 
     #[inline]
     fn intern(&mut self, value: &'s str) -> u32 {
-        if let Some(&index) = self.lookup.get(value) {
-            return index;
+        let address = value.as_ptr() as usize;
+        let slot =
+            ((address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - RECENT_BITS)) as usize;
+        let recent = self.recent[slot];
+        if recent.address == address
+            && recent.len as usize == value.len()
+            && recent.generation == self.generation
+        {
+            return recent.index;
         }
-        let index = self.count;
-        self.count += 1;
-        put_bytes_field(&mut self.encoded, 0x0A, value.as_bytes());
-        self.lookup.insert(value, index);
+        let index = match self.lookup.get(value) {
+            Some(&index) => index,
+            None => {
+                let index = self.count;
+                self.count += 1;
+                put_bytes_field(&mut self.encoded, 0x0A, value.as_bytes());
+                self.lookup.insert(value, index);
+                index
+            }
+        };
+        if let Ok(len) = u32::try_from(value.len()) {
+            self.recent[slot] = Recent {
+                address,
+                len,
+                generation: self.generation,
+                index,
+            };
+        }
         index
     }
 }
@@ -462,6 +503,91 @@ pub(super) fn read_block(
     }
 }
 
+/// A blob's block, or word that it holds only ways.
+pub(super) enum Peeked {
+    OnlyWays,
+    Block(Vec<u8>),
+}
+
+/// [`read_block`] for a pass that only needs to know which blobs hold ways:
+/// stops inflating once the block shows itself to be one group of ways and
+/// nothing else, its string table followed by a single group that runs to
+/// the declared end of the block and starts with a way. The format puts one
+/// type of object in a group, so the rest of it can only be ways. Any other
+/// block is inflated to the end and returned.
+pub(super) fn read_block_unless_only_ways(
+    map: &[u8],
+    location: &BlobLocation,
+    inflater: &mut flate2::Decompress,
+) -> Result<Peeked, String> {
+    let payload = super::base::payload(map, location)?;
+    let blob = BlobView::decode_view(payload)
+        .map_err(|error| format!("blob {}: {error}", location.index))?;
+    let data = match blob.data {
+        Some(BlobDataView::ZlibData(data)) => data,
+        _ => return read_block(map, location, inflater).map(Peeked::Block),
+    };
+    let declared = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+    let mut out =
+        Vec::with_capacity(declared.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1);
+    inflater.reset(true);
+    let mut ended = false;
+    // Inflates until `out` holds `need` bytes or the stream ends.
+    let mut fill = |out: &mut Vec<u8>, need: usize, ended: &mut bool| -> Result<(), String> {
+        while out.len() < need && !*ended {
+            if out.len() == out.capacity() {
+                out.reserve(out.capacity().max(1 << 16));
+            }
+            let (read, wrote) = (inflater.total_in(), inflater.total_out());
+            let status = inflater
+                .decompress_vec(&data[read as usize..], out, flate2::FlushDecompress::None)
+                .map_err(|error| format!("blob {}: {error}", location.index))?;
+            if status == flate2::Status::StreamEnd {
+                *ended = true;
+            } else if inflater.total_in() == read && inflater.total_out() == wrote {
+                return Err(format!("blob {}: corrupt deflate stream", location.index));
+            }
+        }
+        Ok(())
+    };
+    let only_ways = (|| -> Result<bool, String> {
+        let mut pos = 0usize;
+        fill(&mut out, 16, &mut ended)?;
+        if crate::wire::varint(&out, &mut pos) != Some(0x0A) {
+            return Ok(false);
+        }
+        let Some(table) = crate::wire::varint(&out, &mut pos) else {
+            return Ok(false);
+        };
+        let Some(mut pos) = usize::try_from(table).ok().and_then(|t| t.checked_add(pos)) else {
+            return Ok(false);
+        };
+        fill(&mut out, pos.saturating_add(24), &mut ended)?;
+        if crate::wire::varint(&out, &mut pos) != Some(0x12) {
+            return Ok(false);
+        }
+        let Some(group) = crate::wire::varint(&out, &mut pos) else {
+            return Ok(false);
+        };
+        if usize::try_from(group).ok().and_then(|g| g.checked_add(pos)) != Some(declared)
+            || group == 0
+        {
+            return Ok(false);
+        }
+        // Ways are field 3 of a group, length-delimited.
+        Ok(crate::wire::varint(&out, &mut pos) == Some(3 << 3 | 2))
+    })()?;
+    if only_ways {
+        return Ok(Peeked::OnlyWays);
+    }
+    // The rest of the block.
+    while !ended {
+        let need = out.capacity() + 1;
+        fill(&mut out, need, &mut ended)?;
+    }
+    Ok(Peeked::Block(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -672,6 +798,72 @@ mod tests {
         assert_eq!(old.len(), new.len(), "{kind:?}");
         for (index, (a, b)) in old.iter().zip(&new).enumerate() {
             assert!(a == b, "{kind:?} {compression:?}: frame {index} differs");
+        }
+    }
+
+    /// The blob location of a frame `Framer` wrote at the start of `map`.
+    fn location(map: &[u8]) -> BlobLocation {
+        let header = u32::from_be_bytes(map[..4].try_into().unwrap()) as usize;
+        BlobLocation {
+            index: 0,
+            payload_offset: (4 + header) as u64,
+            payload_len: (map.len() - 4 - header) as u32,
+        }
+    }
+
+    #[test]
+    fn peeking_finds_only_way_blocks_and_returns_the_rest_whole() {
+        let way = OsmObject::Way(OsmWay {
+            id: 7,
+            version: 0,
+            node_ids: (1..2000).collect(),
+            tags: [("highway", "residential"), ("name", "Długa")]
+                .into_iter()
+                .collect(),
+        });
+        let node = OsmObject::Node(OsmNode {
+            id: 3,
+            version: 0,
+            decimicro_lat: 500_000_000,
+            decimicro_lon: 200_000_000,
+            tags: [("amenity", "cafe")].into_iter().collect(),
+        });
+        let relation = OsmObject::Relation(OsmRelation {
+            id: 9,
+            version: 0,
+            members: vec![NormalizedRelationMember {
+                member_type: RelationMemberType::Way,
+                member_id: 7,
+                role: "outer".into(),
+            }],
+            tags: [("type", "multipolygon")].into_iter().collect(),
+        });
+        let ways: Vec<&OsmObject> = std::iter::repeat_n(&way, 300).collect();
+        let cases: Vec<(Vec<&OsmObject>, bool)> = vec![
+            (ways.clone(), true),
+            (vec![&node, &node], false),
+            (vec![&relation], false),
+            // Two groups: ways, then a relation.
+            ([ways.as_slice(), &[&relation]].concat(), false),
+        ];
+        let mut inflater = flate2::Decompress::new(true);
+        for (objects, only_ways) in cases {
+            let payload = encode_block(&objects);
+            for compression in [SplitCompression::Zlib(1), SplitCompression::Raw] {
+                let map = Framer::new(compression).frame(&payload).unwrap();
+                let location = location(&map);
+                let full = read_block(&map, &location, &mut inflater).unwrap();
+                assert_eq!(full, payload);
+                match read_block_unless_only_ways(&map, &location, &mut inflater).unwrap() {
+                    Peeked::OnlyWays => {
+                        assert!(only_ways && compression != SplitCompression::Raw)
+                    }
+                    Peeked::Block(block) => {
+                        assert!(!only_ways || compression == SplitCompression::Raw);
+                        assert_eq!(block, payload);
+                    }
+                }
+            }
         }
     }
 

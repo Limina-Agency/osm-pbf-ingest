@@ -28,7 +28,7 @@
 //! ([`split_encode`](super::split_encode)), never as owned objects.
 
 use super::base::read_block;
-use super::split_encode::{self, Framer, Kind, Member, ShardEncoder};
+use super::split_encode::{self, Framer, Kind, Member, Peeked, ShardEncoder};
 use crate::RelationMemberType;
 use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
 use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
@@ -423,9 +423,49 @@ impl NodeMap {
         (shard != NO_SHARD).then_some(shard as u16)
     }
 
+    /// [`get`](Self::get) for every id of `ids`, into `out`. The bucket
+    /// heads of all the ids are fetched first, then their entries, so the
+    /// cache misses of one way's nodes overlap instead of following one
+    /// another.
+    fn get_many(&self, ids: &[i64], out: &mut Vec<Option<u16>>) {
+        out.clear();
+        if self.plain.is_some() || ids.len() < 2 {
+            out.extend(ids.iter().map(|id| self.get(*id)));
+            return;
+        }
+        let buckets = self.heads.len().saturating_sub(1);
+        for id in ids {
+            let bucket = (*id >> BUCKET_BITS) as usize;
+            if *id >= 0 && bucket < buckets {
+                prefetch(&self.heads[bucket]);
+            }
+        }
+        for id in ids {
+            let bucket = (*id >> BUCKET_BITS) as usize;
+            if *id >= 0 && bucket < buckets {
+                prefetch(&self.entries[self.heads[bucket] as usize]);
+            }
+        }
+        out.extend(ids.iter().map(|id| self.get(*id)));
+    }
+
     fn cursor(&self) -> MapCursor<'_> {
         MapCursor { map: self }
     }
+}
+
+/// Asks the CPU to start loading `value`'s cache line.
+#[inline(always)]
+fn prefetch<T>(value: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is only a hint; it reads nothing and cannot fault.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            (value as *const T).cast::<i8>(),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = value;
 }
 
 struct MapCursor<'a> {
@@ -462,40 +502,70 @@ fn is_area_relation(tags: &TagsRef<'_>) -> bool {
     )
 }
 
-/// Decodes `windows` of blobs in parallel, a few at a time, handing their
-/// results to `sink` in file order. The sink takes one batch while the next
-/// is decoded, so writing never holds up the decoding threads.
+/// Decodes `windows` of blobs on the rayon threads, handing their results
+/// to `sink` in file order on the calling thread. Each thread takes the next
+/// window as soon as it is done with one, with at most a few windows decoded
+/// ahead of the sink, so neither a slow window nor the writing holds the
+/// other threads up.
 fn for_windows<T: Send>(
     blobs: &[BlobLocation],
     size: usize,
     work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
-    mut sink: impl FnMut(T) -> Result<(), String> + Send,
+    mut sink: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     let windows: Vec<&[BlobLocation]> = blobs.chunks(size).collect();
-    let batch = rayon::current_num_threads();
-    let mut drain = |results: Vec<Result<T, String>>| -> Result<(), String> {
-        for result in results {
-            sink(result?)?;
+    if windows.is_empty() {
+        return Ok(());
+    }
+    let threads = rayon::current_num_threads();
+    let ahead = 3 * threads;
+    let (tickets, ticket) = crossbeam_channel::bounded::<()>(ahead);
+    for _ in 0..ahead {
+        let _ = tickets.send(());
+    }
+    let (results, result) = crossbeam_channel::unbounded::<(usize, Result<T, String>)>();
+    let next = AtomicUsize::new(0);
+    let (windows, work, next) = (&windows, &work, &next);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            rayon::scope(|workers| {
+                for _ in 0..threads {
+                    let (ticket, results) = (ticket.clone(), results.clone());
+                    workers.spawn(move |_| {
+                        // A closed ticket channel: the sink stopped.
+                        while ticket.recv().is_ok() {
+                            let number = next.fetch_add(1, Ordering::Relaxed);
+                            if number >= windows.len() {
+                                break;
+                            }
+                            let outcome = work(number, windows[number]);
+                            if results.send((number, outcome)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        // Dropping the tickets on the way out, error or not, stops the
+        // workers after their current window.
+        let tickets = tickets;
+        let mut waiting = std::collections::BTreeMap::new();
+        let mut due = 0usize;
+        while due < windows.len() {
+            let (number, outcome) = result
+                .recv()
+                .map_err(|_| "a split worker stopped".to_string())?;
+            waiting.insert(number, outcome);
+            while let Some(outcome) = waiting.remove(&due) {
+                due += 1;
+                sink(outcome?)?;
+                let _ = tickets.send(());
+            }
         }
         Ok(())
-    };
-    let mut pending: Option<Vec<Result<T, String>>> = None;
-    for (number, windows) in windows.chunks(batch).enumerate() {
-        let first = number * batch;
-        let (results, drained) = rayon::join(
-            || {
-                windows
-                    .par_iter()
-                    .enumerate()
-                    .map(|(offset, window)| work(first + offset, window))
-                    .collect::<Vec<_>>()
-            },
-            || pending.take().map_or(Ok(()), &mut drain),
-        );
-        drained?;
-        pending = Some(results);
-    }
-    pending.map_or(Ok(()), drain)
+    })
 }
 
 /// The ways of a block in file order, from views or from the wire.
@@ -622,17 +692,18 @@ impl Section {
         Ok(())
     }
 
-    /// Appends `path` to shard `shard`'s file and removes it; the kernel
-    /// copies it (`copy_file_range`) without a pass through user space.
-    fn append(&mut self, shard: usize, path: &Path) -> Result<(), String> {
-        self.files[shard]
-            .flush()
-            .map_err(|error| error.to_string())?;
-        let mut source =
-            File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        std::io::copy(&mut source, self.files[shard].get_mut())
-            .map_err(|error| error.to_string())?;
-        std::fs::remove_file(path).map_err(|error| error.to_string())
+    /// Appends `paths[shard]` to each shard's file and removes it; the
+    /// kernel copies them (`copy_file_range`) without a pass through user
+    /// space.
+    fn append_all(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        for (file, path) in self.files.iter_mut().zip(paths) {
+            file.flush().map_err(|error| error.to_string())?;
+            let mut source =
+                File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            std::io::copy(&mut source, file.get_mut()).map_err(|error| error.to_string())?;
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// Flushes every file; returns their paths and sizes.
@@ -761,7 +832,19 @@ pub fn split_pbf(
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
             for location in window {
-                let bytes = split_encode::read_block(map, location, &mut inflater)?;
+                // A file not declared sorted has its way blobs looked at
+                // too, only to note that they hold ways.
+                let bytes = if classified {
+                    split_encode::read_block(map, location, &mut inflater)?
+                } else {
+                    match split_encode::read_block_unless_only_ways(map, location, &mut inflater)? {
+                        Peeked::OnlyWays => {
+                            out.kinds.push([false, true, false]);
+                            continue;
+                        }
+                        Peeked::Block(bytes) => bytes,
+                    }
+                };
                 // Way groups stay on the wire: this pass only notes them.
                 let block = Block::decode_with(&bytes, Decoding::Wire)?;
                 let mut pairs = Vec::new();
@@ -874,7 +957,7 @@ pub fn split_pbf(
             let mut out: Vec<(u32, u64)> = Vec::new();
             let mut ways = 0u64;
             let mut node_ids = Vec::new();
-            let mut cursor = node_map.cursor();
+            let mut node_shards = Vec::new();
             let mut inflater = flate2::Decompress::new(true);
             for location in window {
                 let bytes = split_encode::read_block(map, location, &mut inflater)?;
@@ -889,12 +972,11 @@ pub fn split_pbf(
                         continue;
                     }
                     way.node_ids(&block, &mut node_ids)?;
-                    let mut mask = 0u64;
-                    for id in &node_ids {
-                        if let Some(shard) = cursor.get(*id) {
-                            mask |= bit(shard);
-                        }
-                    }
+                    node_map.get_many(&node_ids, &mut node_shards);
+                    let mask = node_shards
+                        .iter()
+                        .flatten()
+                        .fold(0u64, |mask, shard| mask | bit(*shard));
                     for (_, relation) in area_ways[first..].iter().take_while(|(w, _)| *w == id) {
                         out.push((*relation, mask));
                     }
@@ -959,7 +1041,6 @@ pub fn split_pbf(
                 for_relations: 0,
                 crossing: 0,
             };
-            let mut cursor = node_map.cursor();
             let mut node_ids: Vec<i64> = Vec::new();
             let mut node_shards: Vec<Option<u16>> = Vec::new();
             let mut pairs = Vec::new();
@@ -969,15 +1050,11 @@ pub fn split_pbf(
                 for way in ways_of(block) {
                     let way_id = way.id();
                     way.node_ids(block, &mut node_ids)?;
-                    node_shards.clear();
-                    let mut touched = 0u64;
-                    for id in &node_ids {
-                        let shard = cursor.get(*id);
-                        if let Some(shard) = shard {
-                            touched |= bit(shard);
-                        }
-                        node_shards.push(shard);
-                    }
+                    node_map.get_many(&node_ids, &mut node_shards);
+                    let touched = node_shards
+                        .iter()
+                        .flatten()
+                        .fold(0u64, |mask, shard| mask | bit(*shard));
                     let first = area_ways.partition_point(|(w, _)| *w < way_id);
                     let completes = area_ways[first..]
                         .iter()
@@ -1173,15 +1250,21 @@ pub fn split_pbf(
     )?;
     lap(&mut report, "nodes: write");
 
-    // The ways after the nodes.
-    progress("join");
-    for (shard, path) in ways_paths.iter().enumerate() {
-        shard_files.append(shard, path)?;
-    }
-    lap(&mut report, "join");
+    // The ways go after the nodes: the kernel appends them in the
+    // background while the relations are encoded, into files of their own.
+    let joining = std::thread::spawn(move || -> Result<Section, String> {
+        let mut shard_files = shard_files;
+        shard_files.append_all(&ways_paths)?;
+        Ok(shard_files)
+    });
 
     // Pass 6: relations again, written to the shards of their members.
     progress("relations: write");
+    let mut relations_section = Section::create(
+        (0..shards)
+            .map(|shard| dir.join(format!(".shard-{shard:02}.relations")))
+            .collect(),
+    )?;
     member_way_masks.sort_unstable_by_key(|(id, _)| *id);
     let needs_ref = &needs;
     let member_way_masks_ref = &member_way_masks;
@@ -1362,7 +1445,7 @@ pub fn split_pbf(
             Ok(out)
         },
         |out| {
-            shard_files.write(out.frames)?;
+            relations_section.write(out.frames)?;
             if let Some(file) = global.as_mut() {
                 for frame in out.global {
                     file.write_all(&frame).map_err(|error| error.to_string())?;
@@ -1378,6 +1461,19 @@ pub fn split_pbf(
     if let Some(mut file) = global.take() {
         file.flush().map_err(|error| error.to_string())?;
     }
+    let relations_paths: Vec<PathBuf> = relations_section
+        .finish()?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    lap(&mut report, "relations: write");
+
+    // The relations after the ways.
+    progress("join");
+    let mut shard_files = joining
+        .join()
+        .map_err(|_| "appending the ways failed".to_string())??;
+    shard_files.append_all(&relations_paths)?;
     for (shard, (path, bytes)) in shard_files.finish()?.into_iter().enumerate() {
         report.shards[shard].bytes = bytes;
         report.output_bytes += bytes;
@@ -1390,7 +1486,7 @@ pub fn split_pbf(
             f64::from(b[3]) * 1e-7,
         ]);
     }
-    lap(&mut report, "relations: write");
+    lap(&mut report, "join");
     Ok(report)
 }
 
