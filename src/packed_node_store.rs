@@ -200,23 +200,27 @@ impl<'a> BitWriter<'a> {
         }
     }
 
+    /// Appends the low `width` bits of `value`, which holds no others.
+    /// Whole 8-byte words go out at once; `bits` stays below 64.
+    #[inline]
     fn push(&mut self, value: u64, width: u8) {
         if width == 0 {
             return;
         }
         self.pending |= u128::from(value) << self.bits;
         self.bits += u32::from(width);
-        while self.bits >= 8 {
-            self.out.push(self.pending as u8);
-            self.pending >>= 8;
-            self.bits -= 8;
+        if self.bits >= 64 {
+            self.out
+                .extend_from_slice(&(self.pending as u64).to_le_bytes());
+            self.pending >>= 64;
+            self.bits -= 64;
         }
     }
 
     fn finish(self) {
-        if self.bits > 0 {
-            self.out.push(self.pending as u8);
-        }
+        let bytes = self.bits.div_ceil(8) as usize;
+        self.out
+            .extend_from_slice(&(self.pending as u64).to_le_bytes()[..bytes]);
     }
 }
 
@@ -939,6 +943,52 @@ mod tests {
         }
         ids.extend([i64::MIN, -1, 0, i64::MAX, records[0].0]);
         ids
+    }
+
+    #[test]
+    fn bits_are_written_as_one_byte_at_a_time_would_write_them() {
+        let mut state = 7u64;
+        for _ in 0..200 {
+            let mut values = Vec::new();
+            for _ in 0..(state % 300) {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                let width = (state >> 58) as u8 + (state >> 63) as u8;
+                let value = if width == 0 {
+                    0
+                } else {
+                    state.rotate_left(17) >> (64 - u32::from(width))
+                };
+                values.push((value, width));
+            }
+            let mut fast = Vec::new();
+            let mut writer = BitWriter::new(&mut fast);
+            for &(value, width) in &values {
+                writer.push(value, width);
+            }
+            writer.finish();
+            let (mut slow, mut pending, mut bits) = (Vec::new(), 0u128, 0u32);
+            for &(value, width) in &values {
+                pending |= u128::from(value) << bits;
+                bits += u32::from(width);
+                while bits >= 8 {
+                    slow.push(pending as u8);
+                    pending >>= 8;
+                    bits -= 8;
+                }
+            }
+            if bits > 0 {
+                slow.push(pending as u8);
+            }
+            assert_eq!(fast, slow);
+            for (index, &(value, width)) in values.iter().enumerate() {
+                let bit = values[..index].iter().map(|v| usize::from(v.1)).sum();
+                let mut padded = fast.clone();
+                padded.resize(padded.len() + PADDING_BYTES, 0);
+                assert_eq!(read_bits(&padded, bit, width), value);
+            }
+        }
     }
 
     #[test]
