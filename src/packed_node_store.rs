@@ -668,6 +668,7 @@ impl PackedStoreBuilder {
                 // and nothing writes it after this.
                 let map = unsafe { Mmap::map(&file) }
                     .map_err(|error| format!("Failed to mmap {path:?}: {error}"))?;
+                crate::node_store::advise_random_access(&map);
                 (PackedBytes::Disk(map), Some(dir))
             }
         };

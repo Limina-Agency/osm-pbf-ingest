@@ -57,6 +57,24 @@ pub enum NodeStoreStrategy {
     Disk,
 }
 
+/// Tells the kernel a mapped node store is read at random. Lookups jump
+/// around the whole file, and with the default readahead each page fault
+/// reads up to 128 KiB around a 6- or 16-byte record. While the store is in
+/// page cache this changes nothing; once it doesn't fit, readahead evicts
+/// the pages other lookups need. On Poland under a memory limit that left
+/// about 60% of the store cacheable, it cut disk reads from 141 GB to 16 GB
+/// and the read stage from 292 s to 211 s. A failed hint only costs speed.
+pub(crate) fn advise_random_access(map: &Mmap) {
+    #[cfg(unix)]
+    {
+        let _ = map.advise(memmap2::Advice::Random);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = map;
+    }
+}
+
 pub fn choose_node_store_strategy(pbf_bytes: u64, mobile_operational: bool) -> NodeStoreStrategy {
     let threshold = if mobile_operational {
         MOBILE_RAM_STORE_PBF_THRESHOLD_BYTES
@@ -634,6 +652,7 @@ impl DiskSortedNodeStore {
                     Mmap::map(&output)
                         .map_err(|error| format!("Failed to mmap {:?}: {}", output_path, error))?
                 };
+                advise_random_access(&map);
                 // The unsorted spill is dead once its sorted twin exists, and it
                 // is exactly as large. Dropping it here halves the store's peak
                 // disk footprint, which is the difference between fitting and
@@ -758,10 +777,12 @@ impl DiskSortedNodeStore {
             let map = if bytes == 0 {
                 None
             } else {
-                Some(unsafe {
+                let map = unsafe {
                     Mmap::map(&file)
                         .map_err(|error| format!("Failed to mmap {:?}: {}", path, error))?
-                })
+                };
+                advise_random_access(&map);
+                Some(map)
             };
             sorted_paths.push(path);
             maps.push(map);
