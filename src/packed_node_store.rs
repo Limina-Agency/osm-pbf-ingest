@@ -249,6 +249,17 @@ struct Block<'a> {
 }
 
 impl<'a> Block<'a> {
+    /// No block, before a lookup has read one.
+    const EMPTY: Self = Self {
+        bytes: &[],
+        nodes: 0,
+        id_bits: 0,
+        lat_bits: 0,
+        lon_bits: 0,
+        min_lat: 0,
+        min_lon: 0,
+    };
+
     #[inline]
     fn at(bytes: &'a [u8]) -> Self {
         let header: &[u8; HEADER_BYTES] = bytes[..HEADER_BYTES].try_into().unwrap();
@@ -299,13 +310,19 @@ impl<'a> Block<'a> {
         if offset == 0 {
             return Some(self.location(0));
         }
-        // Binary search over nodes 1..nodes, whose offsets increase.
-        let (mut low, mut high) = (1, self.nodes);
+        self.search(1, self.nodes, offset)
+            .map(|index| self.location(index))
+    }
+
+    /// The index of the node `offset` IDs after the block's first, searched
+    /// for among nodes `low..high` (from 1), whose offsets increase.
+    #[inline]
+    fn search(&self, mut low: usize, mut high: usize, offset: u64) -> Option<usize> {
         while low < high {
             let middle = (low + high) / 2;
             let found = self.id_offset(middle);
             if found == offset {
-                return Some(self.location(middle));
+                return Some(middle);
             }
             if found < offset {
                 low = middle + 1;
@@ -315,6 +332,51 @@ impl<'a> Block<'a> {
         }
         None
     }
+
+    /// [`find`](Self::find)'s index, given that node `near` lies `near_offset`
+    /// IDs after the first: a way's next node is often the next one stored,
+    /// which one read then answers.
+    #[inline]
+    fn index_near(&self, offset: u64, near: usize, near_offset: u64) -> Option<usize> {
+        if offset > near_offset {
+            let next = near + 1;
+            if next >= self.nodes {
+                return None;
+            }
+            let found = self.id_offset(next);
+            if found >= offset {
+                return (found == offset).then_some(next);
+            }
+            self.search(next + 1, self.nodes, offset)
+        } else if offset == near_offset {
+            Some(near)
+        } else if offset == 0 {
+            Some(0)
+        } else {
+            self.search(1, near, offset)
+        }
+    }
+}
+
+/// Asks for the cache lines of `bytes[from..to]`, a block a lookup will
+/// read soon.
+#[inline(always)]
+fn prefetch(bytes: &[u8], from: usize, to: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let to = to.min(bytes.len());
+        let mut at = from;
+        while at < to {
+            // SAFETY: a prefetch only hints the cache; the pointer is in bounds.
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch::<_MM_HINT_T0>(bytes.as_ptr().add(at).cast::<i8>());
+            }
+            at += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (bytes, from, to);
 }
 
 fn unpack_block(bytes: &[u8], first: i64, records: &mut Vec<(i64, i32, i32)>) {
@@ -405,6 +467,76 @@ impl PackedNodeStore {
     /// Number of node locations held.
     pub fn record_count(&self) -> u64 {
         self.record_count
+    }
+
+    /// The locations of `node_ids` in 1e-7 degree units, in their order,
+    /// into `out`: what a [`cursor`](Self::cursor) answers for each, faster
+    /// for many IDs at once. The blocks are found for every ID first, so
+    /// that each block can be fetched from memory while earlier IDs are
+    /// still being found in theirs.
+    pub fn get_many_decimicro(&self, node_ids: &[i64], out: &mut Vec<Option<(i32, i32)>>) {
+        /// IDs between asking for a block and reading it.
+        const AHEAD: usize = 16;
+        /// Bytes of a block asked for at most.
+        const FETCH_BYTES: usize = 1024;
+        out.clear();
+        out.reserve(node_ids.len());
+        // The block of each ID, `u32::MAX` for none; consecutive IDs usually
+        // share one, which the range test answers without a search.
+        let mut blocks = Vec::with_capacity(node_ids.len());
+        let (mut start, mut end, mut last) = (1i64, 0i64, u32::MAX);
+        for &id in node_ids {
+            if !(start..=end).contains(&id) {
+                match self.block_of(id) {
+                    Some(block) => {
+                        start = self.firsts[block];
+                        end = self.firsts.get(block + 1).map_or(i64::MAX, |next| next - 1);
+                        last = block as u32;
+                    }
+                    None => {
+                        blocks.push(u32::MAX);
+                        continue;
+                    }
+                }
+            }
+            blocks.push(last);
+        }
+        let bytes = self.bytes.bytes();
+        let mut current = (u32::MAX, Block::EMPTY, 0i64);
+        let (mut near, mut near_offset) = (0usize, 0u64);
+        let mut fetched = u32::MAX;
+        for (position, (&id, &block)) in node_ids.iter().zip(&blocks).enumerate() {
+            if let Some(&ahead) = blocks.get(position + AHEAD)
+                && ahead != u32::MAX
+                && ahead != fetched
+            {
+                fetched = ahead;
+                let from = self.offsets[ahead as usize] as usize;
+                let to = self
+                    .offsets
+                    .get(ahead as usize + 1)
+                    .map_or(bytes.len(), |&next| next as usize)
+                    .min(from + FETCH_BYTES);
+                prefetch(bytes, from, to);
+            }
+            if block == u32::MAX {
+                out.push(None);
+                continue;
+            }
+            if block != current.0 {
+                let at = &bytes[self.offsets[block as usize] as usize..];
+                current = (block, Block::at(at), self.firsts[block as usize]);
+                (near, near_offset) = (0, 0);
+            }
+            let offset = id.wrapping_sub(current.2) as u64;
+            match current.1.index_near(offset, near, near_offset) {
+                Some(index) => {
+                    (near, near_offset) = (index, offset);
+                    out.push(Some(current.1.location(index)));
+                }
+                None => out.push(None),
+            }
+        }
     }
 
     /// A reader that remembers the block of the last lookup, for runs of
@@ -784,6 +916,59 @@ mod tests {
         for &(id, lat, lon) in records.iter().rev() {
             assert_eq!(cursor.get_decimicro(id), Some((lat, lon)), "node {id}");
         }
+    }
+
+    /// IDs in way-like runs: forwards, backwards, repeated, jumping between
+    /// blocks, and some the store lacks.
+    fn queries(records: &[(i64, i32, i32)]) -> Vec<i64> {
+        let mut ids = Vec::new();
+        let mut state = 12_345u64;
+        for _ in 0..2_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let at = (state >> 33) as usize % records.len();
+            let len = 1 + (state >> 20) as usize % 40;
+            let window = &records[at..(at + len).min(records.len())];
+            match (state >> 10) % 4 {
+                0 => ids.extend(window.iter().map(|r| r.0)),
+                1 => ids.extend(window.iter().rev().map(|r| r.0)),
+                2 => ids.extend(window.iter().flat_map(|r| [r.0, r.0 + 1, r.0])),
+                _ => ids.extend(window.iter().step_by(3).map(|r| r.0 - 1)),
+            }
+        }
+        ids.extend([i64::MIN, -1, 0, i64::MAX, records[0].0]);
+        ids
+    }
+
+    #[test]
+    fn the_cursor_and_get_many_answer_like_get() {
+        let records = sample(30_000, 9, 1);
+        let store = store_from(std::slice::from_ref(&records));
+        let ids = queries(&records);
+        let expected = ids
+            .iter()
+            .map(|&id| store.get_decimicro(id))
+            .collect::<Vec<_>>();
+        let mut cursor = store.cursor();
+        let cursored = ids
+            .iter()
+            .map(|&id| cursor.get_decimicro(id))
+            .collect::<Vec<_>>();
+        assert_eq!(cursored, expected);
+        let mut many = vec![Some((1, 1))];
+        store.get_many_decimicro(&ids, &mut many);
+        assert_eq!(many, expected);
+        for chunk in ids.chunks(7) {
+            store.get_many_decimicro(chunk, &mut many);
+            let expected = chunk
+                .iter()
+                .map(|&id| store.get_decimicro(id))
+                .collect::<Vec<_>>();
+            assert_eq!(many, expected);
+        }
+        store.get_many_decimicro(&[], &mut many);
+        assert!(many.is_empty());
     }
 
     #[test]

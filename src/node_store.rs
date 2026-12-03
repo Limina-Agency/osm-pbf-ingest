@@ -146,6 +146,25 @@ impl NodeLocationStore {
         }
     }
 
+    /// The locations of `node_ids` in degrees, `(lat, lng)`, in their order,
+    /// into `out`: what [`get`](Self::get) answers for each, faster for
+    /// many IDs at once than a [`cursor`](Self::cursor).
+    pub fn get_many(&self, node_ids: &[i64], out: &mut Vec<Option<(f64, f64)>>) {
+        out.clear();
+        match self {
+            Self::Packed(store) => {
+                let mut decimicro = Vec::new();
+                store.get_many_decimicro(node_ids, &mut decimicro);
+                out.extend(
+                    decimicro
+                        .into_iter()
+                        .map(|location| location.map(|(lat, lng)| decode_decimicro(lat, lng))),
+                );
+            }
+            other => out.extend(node_ids.iter().map(|&id| other.get(id))),
+        }
+    }
+
     /// Whether the nodes in `node_ids` that the store holds may lie in one of
     /// `areas`. False only when none of them can; a true answer can be wrong,
     /// so check the locations when it matters. The packed store answers from
@@ -1329,6 +1348,22 @@ mod tests {
         let (lat, lng) = store.get(3).map(decode_lat_lng).unwrap();
         assert!((lat - 50.06143).abs() < 1e-6);
         assert!((lng - 19.93658).abs() < 1e-6);
+    }
+
+    #[test]
+    fn get_many_answers_like_get_for_every_store() {
+        let fixtures = sample_fixtures(3_000);
+        let dir = tempfile::tempdir().unwrap();
+        let base = build_store(dir.path(), &fixtures);
+        let disk = NodeLocationStore::open_disk(&base).unwrap();
+        let ids = (-3..3_200)
+            .chain((0..3_200).rev().step_by(5))
+            .collect::<Vec<i64>>();
+        let mut many = Vec::new();
+        disk.get_many(&ids, &mut many);
+        let expected = ids.iter().map(|&id| disk.get(id)).collect::<Vec<_>>();
+        assert_eq!(many, expected);
+        assert!(many.iter().any(Option::is_some) && many.iter().any(Option::is_none));
     }
 
     #[test]
