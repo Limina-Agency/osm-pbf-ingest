@@ -87,7 +87,7 @@ fn relation(
             .map(|&(member_type, member_id, role)| NormalizedRelationMember {
                 member_type,
                 member_id,
-                role: role.to_string(),
+                role: role.into(),
             })
             .collect(),
         tags: tags.iter().copied().collect(),

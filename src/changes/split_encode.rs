@@ -732,7 +732,7 @@ mod tests {
                                     _ => RelationMemberType::Relation,
                                 },
                                 member_id: *id,
-                                role: role.clone(),
+                                role: crate::Role::new(role),
                             })
                             .collect(),
                         tags,

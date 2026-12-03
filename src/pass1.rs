@@ -26,7 +26,7 @@ use crate::progress::{
     INGEST_CANCELLED, IngestStage, SharedIngestProgress, read_fraction, reports_progress,
 };
 use crate::relation_index::{PackedRelationIndex, PackedRelationIndexBuilder};
-use crate::tags::{TagFilter, Tags, TagsRef};
+use crate::tags::{Repeat, TagFilter, Tags, TagsRef};
 
 /// Settings for [`prepare_ingest_index_with_options`]. Every field left unset
 /// falls back to the build profile's default.
@@ -61,6 +61,16 @@ pub struct PrepareOptions {
     /// those `keep_node` accepts, or every tagged node without it. Defaults to
     /// keeping nodes anywhere.
     pub keep_nodes_within: Option<Arc<[DecimicroBox]>>,
+    /// Keep only the relations this accepts, by their tags. Defaults to
+    /// keeping every relation.
+    ///
+    /// A rejected relation is dropped as soon as its tags are read: it is not
+    /// in [`PreparedIngestIndex::supported_relations`] or
+    /// `relation_input_order`, and the membership indexes leave it out.
+    /// [`PreparedIngestIndex::multipolygon_way_ids`] still counts the ways of
+    /// every multipolygon. Most of an extract's relations are routes,
+    /// restrictions and public transport, which a map may not draw.
+    pub keep_relation: Option<fn(&TagsRef<'_>) -> bool>,
     /// The owned-tags filter of the deprecated
     /// [`prepare_ingest_index_keeping_nodes`], used when `keep_node` is unset.
     legacy_keep_node: Option<fn(&Tags) -> bool>,
@@ -102,6 +112,11 @@ impl PrepareOptions {
     /// ```
     pub fn keep_nodes_within(mut self, boxes: &[DecimicroBox]) -> Self {
         self.keep_nodes_within = Some(boxes.into());
+        self
+    }
+
+    pub fn keep_relations(mut self, keep_relation: fn(&TagsRef<'_>) -> bool) -> Self {
+        self.keep_relation = Some(keep_relation);
         self
     }
 
@@ -309,6 +324,7 @@ where
 
     let keep_node = options.node_filter();
     let within = options.keep_nodes_within.clone();
+    let keep_relation = options.keep_relation;
     let mut collector = Collector {
         read_set_len: wanted_blobs.len(),
         nodes: Some(NodeCollector::new(node_strategy, temp_dir)?),
@@ -322,7 +338,15 @@ where
             worker_threads,
             queue_capacity: build_profile.queue_capacity(),
         },
-        move |block, inflated| decode_block(&block, inflated, keep_node, within.as_deref()),
+        move |block, inflated| {
+            decode_block(
+                &block,
+                inflated,
+                keep_node,
+                within.as_deref(),
+                keep_relation,
+            )
+        },
         &should_cancel,
         |chunk| collector.add(chunk, &mut on_progress),
     )?;
@@ -445,6 +469,8 @@ struct Chunk {
     multipolygon_way_ids: Vec<u64>,
     tagged_nodes: Vec<NormalizedNode>,
     node_count: usize,
+    /// Relations decoded, `relations` and those `keep_relation` rejected.
+    decoded_relations: usize,
     // Microseconds: a single block decodes or inserts in well under a
     // millisecond, so summing milliseconds would truncate almost every sample
     // to zero.
@@ -457,6 +483,7 @@ fn decode_block(
     inflated: &mut Vec<u8>,
     keep_node: Option<TagFilter>,
     within: Option<&[DecimicroBox]>,
+    keep_relation: Option<fn(&TagsRef<'_>) -> bool>,
 ) -> Result<Chunk, String> {
     let decode_started = Instant::now();
     // Pass 1 wants no ways: on a file not sorted by type, and in the blob
@@ -499,8 +526,17 @@ fn decode_block(
         let Group::View(group) = group else {
             continue;
         };
-        for relation in group.relations.iter() {
-            let relation = decoded.normalized_relation(relation, &mut pairs)?;
+        for view in group.relations.iter() {
+            chunk.decoded_relations += 1;
+            let Some(relation) = decoded.normalized_relation_if(view, &mut pairs, keep_relation)?
+            else {
+                // A multipolygon's ways still count, as documented.
+                if TagsRef::new(&pairs, Repeat::FirstWins).get("type") == Some("multipolygon") {
+                    let relation = decoded.normalized_relation(view, &mut pairs)?;
+                    chunk.index_multipolygon_ways(&relation)?;
+                }
+                continue;
+            };
             chunk.index_members(&relation)?;
             chunk.relations.push(relation);
         }
@@ -604,25 +640,32 @@ fn push_records(
 }
 
 impl Chunk {
+    fn index_multipolygon_ways(&mut self, relation: &NormalizedRelation) -> Result<(), String> {
+        for member in &relation.members {
+            if member.member_type == RelationMemberType::Way {
+                let way_id = u64::try_from(member.member_id).map_err(|_| {
+                    format!("OSM identifier {} must be non-negative", member.member_id)
+                })?;
+                self.multipolygon_way_ids.push(way_id);
+            }
+        }
+        Ok(())
+    }
+
     fn index_members(&mut self, relation: &NormalizedRelation) -> Result<(), String> {
-        let is_multipolygon = relation.tags.get("type") == Some("multipolygon");
         for member in &relation.members {
             match member.member_type {
-                RelationMemberType::Way => {
-                    self.way_relation_pairs
-                        .push((member.member_id, relation.relation_id));
-                    if is_multipolygon {
-                        let way_id = u64::try_from(member.member_id).map_err(|_| {
-                            format!("OSM identifier {} must be non-negative", member.member_id)
-                        })?;
-                        self.multipolygon_way_ids.push(way_id);
-                    }
-                }
+                RelationMemberType::Way => self
+                    .way_relation_pairs
+                    .push((member.member_id, relation.relation_id)),
                 RelationMemberType::Relation => self
                     .parent_relation_pairs
                     .push((member.member_id, relation.relation_id)),
                 RelationMemberType::Node => {}
             }
+        }
+        if relation.tags.get("type") == Some("multipolygon") {
+            self.index_multipolygon_ways(relation)?;
         }
         Ok(())
     }
@@ -670,7 +713,7 @@ impl Collector {
         self.multipolygon_way_ids.extend(chunk.multipolygon_way_ids);
         self.relation_input_order
             .extend(chunk.relations.iter().map(|relation| relation.relation_id));
-        self.counts.relations += chunk.relations.len();
+        self.counts.relations += chunk.decoded_relations;
         self.relations.extend(chunk.relations);
         self.tagged_nodes.extend(chunk.tagged_nodes);
         self.counts.collector_relation_us += relation_started.elapsed().as_micros() as u64;
@@ -808,6 +851,71 @@ mod tests {
                 .collect::<Vec<_>>(),
             [5, 42]
         );
+    }
+
+    #[test]
+    fn rejected_relations_leave_nothing_but_their_multipolygon_ways() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let way = |member_id, role| TestRelationMember {
+            member_type: MemberType::WAY,
+            member_id,
+            role,
+        };
+        let (bus, outer, parent) = ([way(100, "")], [way(200, "outer")], [way(300, "")]);
+        let child = [TestRelationMember {
+            member_type: MemberType::RELATION,
+            member_id: 1,
+            role: "",
+        }];
+        let bytes = pbf_file(
+            false,
+            &[relation_block(&[
+                TestRelation {
+                    id: 1,
+                    members: &bus,
+                    tags: &[("type", "route"), ("route", "bus")],
+                },
+                TestRelation {
+                    id: 2,
+                    members: &outer,
+                    tags: &[("type", "multipolygon"), ("natural", "wood")],
+                },
+                TestRelation {
+                    id: 3,
+                    members: &child,
+                    tags: &[("type", "route_master")],
+                },
+                TestRelation {
+                    id: 4,
+                    members: &parent,
+                    tags: &[("type", "boundary")],
+                },
+            ])],
+        );
+        let path = write_fixture(dir.path(), &bytes);
+        let prepared = prepare_ingest_index_with_options(
+            &path,
+            IngestBuildProfile::DesktopFull,
+            dir.path(),
+            PrepareOptions::new().keep_relations(|tags| tags.get("type") == Some("boundary")),
+            |_| {},
+            || false,
+        )
+        .expect("prepare");
+        assert_eq!(prepared.relation_input_order, [4]);
+        assert_eq!(prepared.supported_relations.len(), 1);
+        assert_eq!(prepared.supported_relations[0].members[0].role, "");
+        assert!(prepared.way_relation_memberships.contains(300));
+        assert!(!prepared.way_relation_memberships.contains(100));
+        assert!(!prepared.way_relation_memberships.contains(200));
+        assert!(!prepared.parent_relation_memberships.contains(1));
+        // Every multipolygon's ways, kept or not.
+        assert!(prepared.multipolygon_way_ids.contains(200));
+        assert_eq!(prepared.metrics.indexed_relation_objects, 4);
+        // Without the filter, every relation stays.
+        let all = prepare(&path, dir.path());
+        assert_eq!(all.relation_input_order, [1, 2, 3, 4]);
+        assert_eq!(all.supported_relations[1].members[0].role, "outer");
     }
 
     #[test]

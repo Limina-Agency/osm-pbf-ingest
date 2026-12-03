@@ -117,7 +117,7 @@ pub use locate::{
 };
 pub use model::{
     NodeBatch, NormalizedNode, NormalizedRelation, NormalizedRelationMember, NormalizedWay,
-    RelationBatch, RelationMemberType, WayBatch,
+    RelationBatch, RelationMemberType, Role, WayBatch,
 };
 #[allow(deprecated)]
 pub use pass1::prepare_ingest_index_keeping_nodes;

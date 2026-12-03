@@ -115,7 +115,10 @@ fn read<R: BufRead>(input: R) -> Result<Vec<(ChangeAction, OsmObject)>, String> 
                             relation.members.push(NormalizedRelationMember {
                                 member_type,
                                 member_id: required_i64(element, "ref").map_err(at)?,
-                                role: attribute(element, "role").map_err(at)?.unwrap_or_default(),
+                                role: attribute(element, "role")
+                                    .map_err(at)?
+                                    .unwrap_or_default()
+                                    .into(),
                             });
                         }
                     }
