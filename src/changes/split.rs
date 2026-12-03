@@ -297,6 +297,9 @@ pub struct SplitReport {
     pub area_relations_crossing: u64,
     pub relation_copies_extra: u64,
     pub shards: Vec<ShardReport>,
+    /// The bytes each structure the split keeps across passes held at its
+    /// largest, for working out what a planet split needs.
+    pub held: Vec<(String, u64)>,
     pub paths: Vec<PathBuf>,
     pub boxes: Vec<[f64; 4]>,
 }
@@ -418,6 +421,9 @@ fn frames(objects: &[&OsmObject], compression: SplitCompression) -> Result<Vec<V
 
 /// Per shard: the frames a window wrote.
 type ShardFrames = Vec<Vec<Vec<u8>>>;
+/// A relation window's frames per shard, its frames for the relations file,
+/// relations written per shard and the copies beyond one.
+type RelationFrames = (ShardFrames, Vec<Vec<u8>>, Vec<u64>, u64);
 
 struct Section {
     files: Vec<BufWriter<File>>,
@@ -813,6 +819,33 @@ pub fn split_pbf(
         }
     });
     lap(&mut report, "ways: write");
+    {
+        let size = |len: usize, each: usize| (len * each) as u64;
+        report.held = vec![
+            (
+                "node map".into(),
+                size(node_map.starts.len(), 8) + size(node_map.shards.len(), 2),
+            ),
+            ("foreign node needs".into(), size(needs.len(), 16)),
+            (
+                "area relation member ways".into(),
+                size(area_ways.len(), 16),
+            ),
+            (
+                "area relation member nodes".into(),
+                size(area_nodes.len(), 16),
+            ),
+            ("relation member ways".into(), size(member_ways.len(), 8)),
+            (
+                "relation member way shards".into(),
+                size(member_way_masks.len(), 16),
+            ),
+            (
+                "relation ids, index and shards".into(),
+                size(relation_ids.len(), 8 + 1 + 8 + 16),
+            ),
+        ];
+    }
     if options.dry_run {
         report.node_copies_extra = needs.iter().map(|(_, m)| u64::from(m.count_ones())).sum();
         for path in ways_paths {
@@ -983,7 +1016,7 @@ pub fn split_pbf(
     let relation_windows: Vec<(usize, &[BlobLocation])> =
         relation_blobs.chunks(RELATION_WINDOW).enumerate().collect();
     for batch in relation_windows.chunks(rayon::current_num_threads()) {
-        let results: Vec<Result<(ShardFrames, Vec<Vec<u8>>, Vec<u64>, u64), String>> = batch
+        let results: Vec<Result<RelationFrames, String>> = batch
             .par_iter()
             .map(|(number, window)| {
                 let mut next = window_firsts_ref[*number];
