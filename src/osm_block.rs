@@ -9,7 +9,9 @@
 //! the bottom check that against `osmpbfreader` itself.
 
 use crate::tags::{Repeat, Tags, TagsRef};
-use crate::{NormalizedRelation, NormalizedRelationMember, NormalizedWay, RelationMemberType};
+use crate::{
+    NormalizedRelation, NormalizedRelationMember, NormalizedWay, RelationMemberType, Role,
+};
 use buffa::MessageView as _;
 use buffa::RepeatedView;
 use std::borrow::Cow;
@@ -291,6 +293,24 @@ impl<'a> Block<'a> {
         relation: &RelationView<'a>,
         pairs: &mut Vec<TagPair<'s>>,
     ) -> Result<NormalizedRelation, String> {
+        self.normalized_relation_if(relation, pairs, None)
+            .map(|relation| relation.expect("no filter rejects it"))
+    }
+
+    /// [`normalized_relation`](Self::normalized_relation), or `None` when
+    /// `keep` rejects the relation's tags, which then read nothing else.
+    pub(crate) fn normalized_relation_if<'s>(
+        &'s self,
+        relation: &RelationView<'a>,
+        pairs: &mut Vec<TagPair<'s>>,
+        keep: Option<fn(&TagsRef<'_>) -> bool>,
+    ) -> Result<Option<NormalizedRelation>, String> {
+        self.tag_pairs(&relation.keys, &relation.vals, pairs)?;
+        let tags = TagsRef::new(pairs, Repeat::FirstWins);
+        if keep.is_some_and(|keep| !keep(&tags)) {
+            return Ok(None);
+        }
+        let tags = tags.to_tags();
         // At its exact size: pass 1 keeps every supported relation to the
         // end, and a pushed vector holds a quarter more on average.
         let mut members = Vec::with_capacity(
@@ -317,15 +337,14 @@ impl<'a> Block<'a> {
             members.push(NormalizedRelationMember {
                 member_type,
                 member_id: id,
-                role: self.string(i64::from(role))?.to_string(),
+                role: Role::new(self.string(i64::from(role))?),
             });
         }
-        self.tag_pairs(&relation.keys, &relation.vals, pairs)?;
-        Ok(NormalizedRelation {
+        Ok(Some(NormalizedRelation {
             relation_id: relation.id,
-            tags: TagsRef::new(pairs, Repeat::FirstWins).to_tags(),
+            tags,
             members,
-        })
+        }))
     }
 }
 
@@ -789,7 +808,7 @@ mod tests {
                         NormalizedRelationMember {
                             member_type,
                             member_id: id,
-                            role: member.role.to_string(),
+                            role: Role::new(&member.role),
                         }
                     })
                     .collect::<Vec<_>>();

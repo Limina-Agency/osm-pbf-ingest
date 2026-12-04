@@ -1,0 +1,1740 @@
+//! Experiment: splitting a PBF into spatial shards for a sharded compile,
+//! without osmium.
+//!
+//! Each shard file holds what `osmium extract --strategy smart -S
+//! types=multipolygon,boundary,land_area` would put in it: the nodes inside
+//! the shard's box; every way with a node inside it, with all its nodes;
+//! every multipolygon, boundary and land_area relation with a member way
+//! inside it, with all its member ways and their nodes; and every other
+//! relation with a member in the shard (relations of relations included).
+//!
+//! The split never builds a node store. It reads the file in these passes,
+//! each over only the blobs holding the object type it needs:
+//!
+//! 1. relations: which ways and nodes complete an area relation;
+//! 2. nodes: a run-length map from node id to shard (consecutive ids mostly
+//!    sit in one place, so the runs are few);
+//! 3. ways: the shards each way touches, and so each area relation's shards;
+//! 4. ways again: each way written to its shards, recording the nodes a
+//!    shard needs from outside its box;
+//! 5. nodes again: each node written to its own shard and the shards that
+//!    need it;
+//! 6. relations again: each relation written to the shards of its members.
+//!
+//! Every shard file is sorted by type then id: the ways go to a temporary
+//! file per shard, the nodes straight into the shard files, then the ways
+//! are appended (copied by the kernel) and the relations written after them.
+//! Shard blocks are encoded straight from the input blocks
+//! ([`split_encode`](super::split_encode)), never as owned objects.
+
+use super::base::read_block;
+use super::split_encode::{self, Framer, Kind, Member, Peeked, ShardEncoder};
+use crate::RelationMemberType;
+use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
+use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
+use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, for_each_node};
+use crate::pbf_writer::{BLOB_TYPE_HEADER, Header, encode_header, frame_blob};
+use crate::tags::{Repeat, TagsRef};
+use buffa::Message as _;
+use memmap2::Mmap;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap as HashMap;
+use serde::Serialize;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Node or way blobs one task decodes together: about a block's worth of
+/// objects for each of 16 shards.
+const WINDOW: usize = 16;
+/// Relation blobs one task decodes together: relations are big.
+const RELATION_WINDOW: usize = 2;
+/// The most shards a split makes: a shard set is a `u64`.
+pub const MAX_SHARDS: usize = 64;
+/// One histogram cell, in 1e-7 degrees (0.05 degrees).
+const CELL: i64 = 500_000;
+
+/// How shard blocks are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SplitCompression {
+    /// Uncompressed: no deflate on write, none on read.
+    Raw,
+    /// zlib at this level (1 fast to 9 small; 6 is what osmium writes).
+    Zlib(u32),
+}
+
+/// Where the shards are, in 1e-7 degrees.
+#[derive(Debug, Clone, Serialize)]
+pub enum ShardLayout {
+    /// A grid: shard `i * (ys.len() + 1) + j` lies between longitudes
+    /// `xs[i - 1]` and `xs[i]` and latitudes `ys[j - 1]` and `ys[j]`, the
+    /// outer ones reaching the poles and the antimeridian.
+    Grid { xs: Vec<i32>, ys: Vec<i32> },
+    /// A k-d tree whose leaves hold about equal numbers of nodes.
+    Tree { root: KdNode },
+}
+
+/// A k-d tree node: west and south of `at` go `low`, the rest `high`.
+#[derive(Debug, Clone, Serialize)]
+pub enum KdNode {
+    Leaf(u16),
+    Split {
+        vertical: bool,
+        at: i32,
+        low: Box<KdNode>,
+        high: Box<KdNode>,
+    },
+}
+
+impl ShardLayout {
+    pub fn shards(&self) -> usize {
+        match self {
+            Self::Grid { xs, ys } => (xs.len() + 1) * (ys.len() + 1),
+            Self::Tree { root } => {
+                fn leaves(node: &KdNode) -> usize {
+                    match node {
+                        KdNode::Leaf(_) => 1,
+                        KdNode::Split { low, high, .. } => leaves(low) + leaves(high),
+                    }
+                }
+                leaves(root)
+            }
+        }
+    }
+
+    /// The shard holding a location; west and south edges are inclusive.
+    pub fn shard(&self, lat: i32, lon: i32) -> u16 {
+        match self {
+            Self::Grid { xs, ys } => {
+                let i = xs.partition_point(|x| *x <= lon);
+                let j = ys.partition_point(|y| *y <= lat);
+                (i * (ys.len() + 1) + j) as u16
+            }
+            Self::Tree { root } => {
+                let mut node = root;
+                loop {
+                    match node {
+                        KdNode::Leaf(shard) => return *shard,
+                        KdNode::Split {
+                            vertical,
+                            at,
+                            low,
+                            high,
+                        } => {
+                            let value = if *vertical { lon } else { lat };
+                            node = if value < *at { low } else { high };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`shard`](Self::shard) for a hot loop: a k-d tree flattened into an
+    /// array, each step picking a child by index rather than by a branch.
+    fn locator(&self) -> Locator<'_> {
+        let Self::Tree { root } = self else {
+            return Locator::Layout(self);
+        };
+        fn flatten(node: &KdNode, nodes: &mut Vec<FlatSplit>) -> u32 {
+            match node {
+                KdNode::Leaf(shard) => FLAT_LEAF | u32::from(*shard),
+                KdNode::Split {
+                    vertical,
+                    at,
+                    low,
+                    high,
+                } => {
+                    let index = nodes.len();
+                    nodes.push(FlatSplit {
+                        vertical: *vertical,
+                        at: *at,
+                        children: [0, 0],
+                    });
+                    let low = flatten(low, nodes);
+                    let high = flatten(high, nodes);
+                    nodes[index].children = [low, high];
+                    index as u32
+                }
+            }
+        }
+        let mut nodes = Vec::new();
+        match flatten(root, &mut nodes) {
+            leaf if leaf & FLAT_LEAF != 0 => Locator::One((leaf & !FLAT_LEAF) as u16),
+            _ => Locator::Flat(nodes),
+        }
+    }
+
+    /// Each shard's box: west, south, east, north, in 1e-7 degrees.
+    pub fn boxes(&self) -> Vec<[i32; 4]> {
+        const WORLD: [i32; 4] = [-1_800_000_000, -900_000_000, 1_800_000_000, 900_000_000];
+        match self {
+            Self::Grid { xs, ys } => {
+                let edges = |cuts: &[i32], low: i32, high: i32| {
+                    let mut edges = vec![low];
+                    edges.extend_from_slice(cuts);
+                    edges.push(high);
+                    edges
+                };
+                let xe = edges(xs, WORLD[0], WORLD[2]);
+                let ye = edges(ys, WORLD[1], WORLD[3]);
+                let mut boxes = Vec::new();
+                for i in 0..xe.len() - 1 {
+                    for j in 0..ye.len() - 1 {
+                        boxes.push([xe[i], ye[j], xe[i + 1], ye[j + 1]]);
+                    }
+                }
+                boxes
+            }
+            Self::Tree { root } => {
+                let mut boxes = vec![WORLD; self.shards()];
+                fn walk(node: &KdNode, area: [i32; 4], boxes: &mut [[i32; 4]]) {
+                    match node {
+                        KdNode::Leaf(shard) => boxes[usize::from(*shard)] = area,
+                        KdNode::Split {
+                            vertical,
+                            at,
+                            low,
+                            high,
+                        } => {
+                            let (mut a, mut b) = (area, area);
+                            if *vertical {
+                                a[2] = *at;
+                                b[0] = *at;
+                            } else {
+                                a[3] = *at;
+                                b[1] = *at;
+                            }
+                            walk(low, a, boxes);
+                            walk(high, b, boxes);
+                        }
+                    }
+                }
+                walk(root, WORLD, &mut boxes);
+                boxes
+            }
+        }
+    }
+
+    /// A k-d tree of `shards` leaves over a node histogram (cell centre and
+    /// count), each split putting the nodes on either side in proportion to
+    /// the leaves there, across the longer side of the cells it splits.
+    pub fn balanced(histogram: &[(i32, i32, u64)], shards: usize) -> Self {
+        fn build(cells: &mut [(i32, i32, u64)], shards: usize, next: &mut u16) -> KdNode {
+            if shards <= 1 || cells.len() <= 1 {
+                // Leftover leaves still get numbers, so the count is exact.
+                let leaf = KdNode::Leaf(*next);
+                *next += 1;
+                let mut node = leaf;
+                for _ in 1..shards {
+                    let extra = KdNode::Leaf(*next);
+                    *next += 1;
+                    node = KdNode::Split {
+                        vertical: true,
+                        at: i32::MAX,
+                        low: Box::new(node),
+                        high: Box::new(extra),
+                    };
+                }
+                return node;
+            }
+            let (lon_min, lon_max) = cells
+                .iter()
+                .fold((i32::MAX, i32::MIN), |(a, b), c| (a.min(c.1), b.max(c.1)));
+            let (lat_min, lat_max) = cells
+                .iter()
+                .fold((i32::MAX, i32::MIN), |(a, b), c| (a.min(c.0), b.max(c.0)));
+            // Longitude degrees shrink with latitude; compare like for like.
+            let mid_lat = f64::from(lat_min / 2 + lat_max / 2) * 1e-7;
+            let width = f64::from(lon_max - lon_min) * mid_lat.to_radians().cos();
+            let vertical = width >= f64::from(lat_max - lat_min);
+            if vertical {
+                cells.sort_unstable_by_key(|c| c.1);
+            } else {
+                cells.sort_unstable_by_key(|c| c.0);
+            }
+            let low_shards = shards / 2;
+            let total: u64 = cells.iter().map(|c| c.2).sum();
+            let target = total as f64 * low_shards as f64 / shards as f64;
+            let key = |c: &(i32, i32, u64)| if vertical { c.1 } else { c.0 };
+            let mut sum = 0u64;
+            let mut cut = 1;
+            for (index, cell) in cells.iter().enumerate() {
+                sum += cell.2;
+                if sum as f64 >= target {
+                    cut = index + 1;
+                    break;
+                }
+            }
+            // Never split a column or row of cells.
+            while cut < cells.len() && key(&cells[cut]) == key(&cells[cut - 1]) {
+                cut += 1;
+            }
+            if cut >= cells.len() {
+                cut = cells.len() - 1;
+                while cut > 1 && key(&cells[cut]) == key(&cells[cut - 1]) {
+                    cut -= 1;
+                }
+            }
+            // Cells are centred; the edge between two lies half a cell away.
+            let at = key(&cells[cut]) - (CELL / 2) as i32;
+            let (low, high) = cells.split_at_mut(cut);
+            let low = build(low, low_shards, next);
+            let high = build(high, shards - low_shards, next);
+            KdNode::Split {
+                vertical,
+                at,
+                low: Box::new(low),
+                high: Box::new(high),
+            }
+        }
+        let mut cells = histogram.to_vec();
+        let mut next = 0;
+        let root = build(&mut cells, shards.max(1), &mut next);
+        Self::Tree { root }
+    }
+}
+
+const FLAT_LEAF: u32 = 1 << 31;
+
+struct FlatSplit {
+    vertical: bool,
+    at: i32,
+    /// West or south of `at`, then the rest: a split's index, or a shard
+    /// with [`FLAT_LEAF`] set.
+    children: [u32; 2],
+}
+
+/// Finds the shard of a location, as [`ShardLayout::shard`] does.
+enum Locator<'a> {
+    Layout(&'a ShardLayout),
+    One(u16),
+    Flat(Vec<FlatSplit>),
+}
+
+impl Locator<'_> {
+    #[inline]
+    fn shard(&self, lat: i32, lon: i32) -> u16 {
+        match self {
+            Self::Layout(layout) => layout.shard(lat, lon),
+            Self::One(shard) => *shard,
+            Self::Flat(nodes) => {
+                let mut index = 0usize;
+                loop {
+                    let node = &nodes[index];
+                    let value = if node.vertical { lon } else { lat };
+                    let child = node.children[usize::from(value >= node.at)];
+                    if child & FLAT_LEAF != 0 {
+                        return (child & !FLAT_LEAF) as u16;
+                    }
+                    index = child as usize;
+                }
+            }
+        }
+    }
+}
+
+/// How to split.
+#[derive(Debug, Clone)]
+pub struct SplitOptions {
+    pub layout: ShardLayout,
+    pub compression: SplitCompression,
+    /// Also write every relation into `relations.osm.pbf`, which a sharded
+    /// compile reads for the global membership order.
+    pub relations_file: bool,
+    /// Count what the split would copy without writing anything: stops after
+    /// the second way pass.
+    pub dry_run: bool,
+}
+
+/// What a split did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct SplitReport {
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub passes: Vec<(String, f64)>,
+    pub node_runs: usize,
+    pub nodes: u64,
+    pub ways: u64,
+    /// Ways touching more than one shard.
+    pub ways_crossing: u64,
+    /// Way copies beyond one per way: crossing ways, and member ways copied
+    /// to complete an area relation.
+    pub way_copies_extra: u64,
+    /// Of those, the copies that only complete an area relation.
+    pub way_copies_for_relations: u64,
+    /// Node copies beyond one per node.
+    pub node_copies_extra: u64,
+    pub relations: u64,
+    pub area_relations: u64,
+    pub area_relations_crossing: u64,
+    pub relation_copies_extra: u64,
+    pub shards: Vec<ShardReport>,
+    /// The bytes each structure the split keeps across passes held at its
+    /// largest, for working out what a planet split needs.
+    pub held: Vec<(String, u64)>,
+    pub paths: Vec<PathBuf>,
+    pub boxes: Vec<[f64; 4]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ShardReport {
+    pub nodes_own: u64,
+    pub nodes_foreign: u64,
+    pub ways: u64,
+    pub relations: u64,
+    pub bytes: u64,
+}
+
+/// A node-id to shard map: runs of consecutive (present) ids in one shard.
+///
+/// Stored per bucket of `1 << BUCKET_BITS` ids: the runs starting in the
+/// bucket as packed `offset << 8 | shard` entries, led by one at offset 0
+/// for the run covering the bucket's first id. A lookup reads two adjacent
+/// bucket heads and a few adjacent entries, about two cache misses, where a
+/// search of the run starts took four or more, and the map is half the size.
+struct NodeMap {
+    heads: Vec<u32>,
+    entries: Vec<u32>,
+    /// The shard of the last run, for ids past the last bucket.
+    tail: Option<u16>,
+    runs: usize,
+    /// The plain run starts and shards, kept only for a map the buckets
+    /// cannot hold (negative or unsorted ids), searched as they are.
+    plain: Option<(Vec<i64>, Vec<u16>)>,
+}
+
+const BUCKET_BITS: u32 = 12;
+/// An entry's shard when no run covers the bucket's first id.
+const NO_SHARD: u32 = 0xFF;
+
+impl NodeMap {
+    fn new(starts: Vec<i64>, shards: Vec<u16>) -> Self {
+        let runs = starts.len();
+        let bucketable = starts.first().is_none_or(|first| *first >= 0)
+            && starts.windows(2).all(|pair| pair[0] < pair[1])
+            && shards.iter().all(|shard| u32::from(*shard) < NO_SHARD);
+        if !bucketable {
+            return Self {
+                heads: Vec::new(),
+                entries: Vec::new(),
+                tail: None,
+                runs,
+                plain: Some((starts, shards)),
+            };
+        }
+        let buckets = starts
+            .last()
+            .map_or(0, |last| (*last >> BUCKET_BITS) as usize + 1);
+        let mut heads = Vec::with_capacity(buckets + 1);
+        let mut entries = Vec::with_capacity(runs + buckets);
+        let mut next = 0usize;
+        let mut cover = NO_SHARD;
+        for bucket in 0..buckets {
+            heads.push(entries.len() as u32);
+            let base = (bucket as i64) << BUCKET_BITS;
+            while next < runs && starts[next] <= base {
+                cover = u32::from(shards[next]);
+                next += 1;
+            }
+            entries.push(cover);
+            let end = base + (1 << BUCKET_BITS);
+            while next < runs && starts[next] < end {
+                cover = u32::from(shards[next]);
+                entries.push(((starts[next] - base) as u32) << 8 | cover);
+                next += 1;
+            }
+        }
+        heads.push(entries.len() as u32);
+        Self {
+            heads,
+            entries,
+            tail: shards.last().copied(),
+            runs,
+            plain: None,
+        }
+    }
+
+    /// The bytes it holds.
+    fn bytes(&self) -> u64 {
+        let plain = self
+            .plain
+            .as_ref()
+            .map_or(0, |(starts, shards)| starts.len() * 8 + shards.len() * 2);
+        (self.heads.len() * 4 + self.entries.len() * 4 + plain) as u64
+    }
+
+    #[inline]
+    fn get(&self, id: i64) -> Option<u16> {
+        if let Some((starts, shards)) = &self.plain {
+            let index = starts.partition_point(|start| *start <= id);
+            return (index > 0).then(|| shards[index - 1]);
+        }
+        if id < 0 {
+            // Every run starts at 0 or above.
+            return None;
+        }
+        let bucket = (id >> BUCKET_BITS) as usize;
+        if bucket + 1 >= self.heads.len() {
+            return self.tail;
+        }
+        let low = self.heads[bucket] as usize;
+        let high = self.heads[bucket + 1] as usize;
+        let offset = (id & ((1 << BUCKET_BITS) - 1)) as u32;
+        let entries = &self.entries[low..high];
+        // The first entry is at offset 0, so some entry covers the id.
+        let at = if entries.len() <= 16 {
+            // Entries are in offset order: the covering one is the last at
+            // or before the id, counted without a branch per entry.
+            entries[1..]
+                .iter()
+                .map(|entry| usize::from(entry >> 8 <= offset))
+                .sum::<usize>()
+        } else {
+            entries.partition_point(|entry| entry >> 8 <= offset) - 1
+        };
+        let shard = entries[at] & 0xFF;
+        (shard != NO_SHARD).then_some(shard as u16)
+    }
+
+    /// [`get`](Self::get) for every id of `ids`, into `out`. The bucket
+    /// heads of all the ids are fetched first, then their entries, so the
+    /// cache misses of one way's nodes overlap instead of following one
+    /// another.
+    fn get_many(&self, ids: &[i64], out: &mut Vec<Option<u16>>) {
+        out.clear();
+        if self.plain.is_some() || ids.len() < 2 {
+            out.extend(ids.iter().map(|id| self.get(*id)));
+            return;
+        }
+        let buckets = self.heads.len().saturating_sub(1);
+        for id in ids {
+            let bucket = (*id >> BUCKET_BITS) as usize;
+            if *id >= 0 && bucket < buckets {
+                prefetch(&self.heads[bucket]);
+            }
+        }
+        for id in ids {
+            let bucket = (*id >> BUCKET_BITS) as usize;
+            if *id >= 0 && bucket < buckets {
+                prefetch(&self.entries[self.heads[bucket] as usize]);
+            }
+        }
+        out.extend(ids.iter().map(|id| self.get(*id)));
+    }
+
+    fn cursor(&self) -> MapCursor<'_> {
+        MapCursor { map: self }
+    }
+}
+
+/// Asks the CPU to start loading `value`'s cache line.
+#[inline(always)]
+fn prefetch<T>(value: &T) {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a prefetch is only a hint; it reads nothing and cannot fault.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+            (value as *const T).cast::<i8>(),
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = value;
+}
+
+struct MapCursor<'a> {
+    map: &'a NodeMap,
+}
+
+impl MapCursor<'_> {
+    #[inline]
+    fn get(&mut self, id: i64) -> Option<u16> {
+        self.map.get(id)
+    }
+}
+
+/// Shards in a set.
+fn each(mut mask: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        if mask == 0 {
+            return None;
+        }
+        let shard = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        Some(shard)
+    })
+}
+
+fn bit(shard: u16) -> u64 {
+    1u64 << shard
+}
+
+fn is_area_relation(tags: &TagsRef<'_>) -> bool {
+    matches!(
+        tags.get("type"),
+        Some("multipolygon" | "boundary" | "land_area")
+    )
+}
+
+/// Decodes `windows` of blobs on the rayon threads, handing their results
+/// to `sink` in file order on the calling thread. Each thread takes the next
+/// window as soon as it is done with one, with at most a few windows decoded
+/// ahead of the sink, so neither a slow window nor the writing holds the
+/// other threads up.
+fn for_windows<T: Send>(
+    blobs: &[BlobLocation],
+    size: usize,
+    work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
+    mut sink: impl FnMut(T) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let windows: Vec<&[BlobLocation]> = blobs.chunks(size).collect();
+    if windows.is_empty() {
+        return Ok(());
+    }
+    let threads = rayon::current_num_threads();
+    let ahead = 3 * threads;
+    let (tickets, ticket) = crossbeam_channel::bounded::<()>(ahead);
+    for _ in 0..ahead {
+        let _ = tickets.send(());
+    }
+    let (results, result) = crossbeam_channel::unbounded::<(usize, Result<T, String>)>();
+    let next = AtomicUsize::new(0);
+    let (windows, work, next) = (&windows, &work, &next);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            rayon::scope(|workers| {
+                for _ in 0..threads {
+                    let (ticket, results) = (ticket.clone(), results.clone());
+                    workers.spawn(move |_| {
+                        // A closed ticket channel: the sink stopped.
+                        while ticket.recv().is_ok() {
+                            let number = next.fetch_add(1, Ordering::Relaxed);
+                            if number >= windows.len() {
+                                break;
+                            }
+                            let outcome = work(number, windows[number]);
+                            if results.send((number, outcome)).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        // Dropping the tickets on the way out, error or not, stops the
+        // workers after their current window.
+        let tickets = tickets;
+        let mut waiting = std::collections::BTreeMap::new();
+        let mut due = 0usize;
+        while due < windows.len() {
+            let (number, outcome) = result
+                .recv()
+                .map_err(|_| "a split worker stopped".to_string())?;
+            waiting.insert(number, outcome);
+            while let Some(outcome) = waiting.remove(&due) {
+                due += 1;
+                sink(outcome?)?;
+                let _ = tickets.send(());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// The ways of a block in file order, from views or from the wire.
+#[derive(Clone, Copy)]
+enum WayRef<'b, 'a> {
+    View(&'b WayView<'a>),
+    Plain(&'b PlainWay<'a>),
+}
+
+impl<'b, 'a> WayRef<'b, 'a> {
+    fn id(&self) -> i64 {
+        match self {
+            Self::View(way) => way.id,
+            Self::Plain(way) => way.id,
+        }
+    }
+
+    fn node_ids(&self, block: &Block<'a>, node_ids: &mut Vec<i64>) -> Result<(), String> {
+        match self {
+            Self::View(way) => {
+                block.way_node_ids(way, node_ids);
+                Ok(())
+            }
+            Self::Plain(way) => way.node_ids(node_ids),
+        }
+    }
+
+    fn tags<'s>(&self, block: &'s Block<'a>, pairs: &mut Vec<TagPair<'s>>) -> Result<(), String> {
+        match self {
+            Self::View(way) => block.tag_pairs(&way.keys, &way.vals, pairs),
+            Self::Plain(way) => block.plain_tag_pairs(way, pairs),
+        }
+    }
+}
+
+fn ways_of<'b, 'a>(block: &'b Block<'a>) -> impl Iterator<Item = WayRef<'b, 'a>> {
+    block.each_group().flat_map(|group| {
+        let (views, plain): (&'b [WayView<'a>], &'b [PlainWay<'a>]) = match group {
+            Group::View(group) => (&group.ways, &[]),
+            Group::Ways(ways) => (&[], ways),
+        };
+        views
+            .iter()
+            .map(WayRef::View)
+            .chain(plain.iter().map(WayRef::Plain))
+    })
+}
+
+/// A window's blocks, inflated.
+fn inflate_window(map: &[u8], window: &[BlobLocation]) -> Result<Vec<Vec<u8>>, String> {
+    let mut inflater = flate2::Decompress::new(true);
+    window
+        .iter()
+        .map(|location| split_encode::read_block(map, location, &mut inflater))
+        .collect()
+}
+
+/// A relation's members, as `Block::normalized_relation` reads them:
+/// `memids`, `types` and `roles_sid` zipped, the shortest list deciding the
+/// count, a member of an unknown type dropped but its id delta counted.
+fn relation_members<'s>(
+    block: &'s Block<'_>,
+    relation: &RelationView<'_>,
+    with_roles: bool,
+    members: &mut Vec<Member<'s>>,
+) -> Result<(), String> {
+    members.clear();
+    let mut id = 0i64;
+    for ((delta, member_type), role) in relation
+        .memids
+        .iter()
+        .zip(relation.types.iter().copied())
+        .zip(relation.roles_sid.iter().copied())
+    {
+        id += delta;
+        let member_type = match member_type {
+            0 => RelationMemberType::Node,
+            1 => RelationMemberType::Way,
+            2 => RelationMemberType::Relation,
+            _ => continue,
+        };
+        let role = if with_roles {
+            block.string(i64::from(role))?
+        } else {
+            ""
+        };
+        members.push(Member {
+            member_type,
+            id,
+            role,
+        });
+    }
+    Ok(())
+}
+
+/// Per shard: the frames a window wrote.
+type ShardFrames = Vec<Vec<Vec<u8>>>;
+
+/// One file per shard, buffered.
+struct Section {
+    files: Vec<BufWriter<File>>,
+    paths: Vec<PathBuf>,
+}
+
+impl Section {
+    fn create(paths: Vec<PathBuf>) -> Result<Self, String> {
+        let mut files = Vec::new();
+        for path in &paths {
+            let file =
+                File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            files.push(BufWriter::with_capacity(1 << 20, file));
+        }
+        Ok(Self { files, paths })
+    }
+
+    fn write(&mut self, frames: ShardFrames) -> Result<(), String> {
+        for (shard, frames) in frames.into_iter().enumerate() {
+            for frame in frames {
+                self.files[shard]
+                    .write_all(&frame)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends `paths[shard]` to each shard's file and removes it; the
+    /// kernel copies them (`copy_file_range`) without a pass through user
+    /// space.
+    fn append_all(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        for (file, path) in self.files.iter_mut().zip(paths) {
+            file.flush().map_err(|error| error.to_string())?;
+            let mut source =
+                File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+            std::io::copy(&mut source, file.get_mut()).map_err(|error| error.to_string())?;
+            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Flushes every file; returns their paths and sizes.
+    fn finish(self) -> Result<Vec<(PathBuf, u64)>, String> {
+        let mut done = Vec::new();
+        for (file, path) in self.files.into_iter().zip(self.paths) {
+            let file = file.into_inner().map_err(|error| error.to_string())?;
+            let bytes = file.metadata().map_err(|error| error.to_string())?.len();
+            done.push((path, bytes));
+        }
+        Ok(done)
+    }
+}
+
+/// The frame of one block, as the splitter first wrote it: what
+/// [`split_encode::Framer`] must match.
+#[cfg(test)]
+pub(super) fn frame(payload: &[u8], compression: SplitCompression) -> Result<Vec<u8>, String> {
+    let raw_size = i32::try_from(payload.len()).map_err(|_| "block too large".to_string())?;
+    let data = match compression {
+        SplitCompression::Raw => BlobData::Raw(payload.to_vec()),
+        SplitCompression::Zlib(level) => {
+            let mut encoder = flate2::write::ZlibEncoder::new(
+                Vec::with_capacity(payload.len() / 2),
+                flate2::Compression::new(level),
+            );
+            encoder
+                .write_all(payload)
+                .map_err(|error| error.to_string())?;
+            BlobData::ZlibData(encoder.finish().map_err(|error| error.to_string())?)
+        }
+    };
+    let blob = Blob {
+        raw_size: Some(raw_size),
+        data: Some(data),
+    };
+    Ok(frame_blob(
+        crate::pbf_writer::BLOB_TYPE_DATA,
+        &blob.encode_to_vec(),
+    ))
+}
+
+/// Splits `input` into one file per shard in `dir`, named
+/// `shard-NN.osm.pbf`.
+pub fn split_pbf(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    mut progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    let shards = options.layout.shards();
+    if shards == 0 || shards > MAX_SHARDS {
+        return Err(format!("{shards} shards: a split makes 1 to {MAX_SHARDS}"));
+    }
+    let layout = &options.layout;
+    let locator = &layout.locator();
+    let compression = options.compression;
+    let start = Instant::now();
+    std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+    let file = File::open(input).map_err(|error| format!("{}: {error}", input.display()))?;
+    // SAFETY: read only, for the duration of this call.
+    let map =
+        unsafe { Mmap::map(&file) }.map_err(|error| format!("{}: {error}", input.display()))?;
+    // The index scan hops from blob header to blob header, which defeats
+    // the kernel's readahead on a cold file (Poland: 36 s instead of 2 s);
+    // every pass reads the whole file anyway, so ask for all of it now.
+    // memmap2 has no advice outside Unix.
+    #[cfg(unix)]
+    let _ = map.advise(memmap2::Advice::WillNeed);
+    let mut index = PbfBlobIndex::scan(input).map_err(|error| error.to_string())?;
+    let summary = index.classify(input).map_err(|error| error.to_string())?;
+    let map = &map[..];
+    // A file not declared sorted (openstreetmap.fr extracts) has every blob
+    // looked at in the first pass; a sorted one only its node and relation
+    // blobs.
+    let classified = summary.method != crate::blob_index::ClassifyMethod::Assumed;
+    let first_blobs: Vec<BlobLocation> = if classified {
+        index
+            .blobs_containing_any(&[ObjectKind::Node, ObjectKind::Relation])
+            .copied()
+            .collect()
+    } else {
+        index.data_blobs().to_vec()
+    };
+
+    let mut report = SplitReport {
+        input_bytes: index.file_len(),
+        shards: vec![ShardReport::default(); shards],
+        ..SplitReport::default()
+    };
+    report
+        .passes
+        .push(("index".to_string(), start.elapsed().as_secs_f64()));
+    let mut clock = Instant::now();
+    let mut lap = |report: &mut SplitReport, name: &str| {
+        report
+            .passes
+            .push((name.to_string(), clock.elapsed().as_secs_f64()));
+        clock = Instant::now();
+    };
+
+    // Pass 1: nodes and relations together. The run-length map from node id
+    // to shard; which ways and nodes complete each area relation, and which
+    // ways are members of any relation.
+    progress("nodes and relations: map");
+    #[derive(Default)]
+    struct FirstWindow {
+        kinds: Vec<[bool; 3]>,
+        runs: Vec<(i64, u16)>,
+        nodes: u64,
+        area: Vec<bool>,
+        ids: Vec<i64>,
+        area_ways: Vec<(i64, u32)>,
+        area_nodes: Vec<(i64, u32)>,
+        member_ways: Vec<i64>,
+    }
+    let mut relation_ids: Vec<i64> = Vec::new();
+    let mut relation_area: Vec<bool> = Vec::new();
+    let mut area_ways: Vec<(i64, u32)> = Vec::new();
+    let mut area_nodes: Vec<(i64, u32)> = Vec::new();
+    let mut member_ways: Vec<i64> = Vec::new();
+    let mut starts: Vec<i64> = Vec::new();
+    let mut run_shards: Vec<u16> = Vec::new();
+    let mut lists: [Vec<BlobLocation>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for_windows(
+        &first_blobs,
+        WINDOW,
+        |_, window| {
+            let mut out = FirstWindow::default();
+            let mut inflater = flate2::Decompress::new(true);
+            for location in window {
+                // A file not declared sorted has its way blobs looked at
+                // too, only to note that they hold ways.
+                let bytes = if classified {
+                    split_encode::read_block(map, location, &mut inflater)?
+                } else {
+                    match split_encode::read_block_unless_only_ways(map, location, &mut inflater)? {
+                        Peeked::OnlyWays => {
+                            out.kinds.push([false, true, false]);
+                            continue;
+                        }
+                        Peeked::Block(bytes) => bytes,
+                    }
+                };
+                // Way groups stay on the wire: this pass only notes them.
+                let block = Block::decode_with(&bytes, Decoding::Wire)?;
+                let mut pairs = Vec::new();
+                let mut members = Vec::new();
+                let mut kinds = [false; 3];
+                for group in block.each_group() {
+                    let group = match group {
+                        Group::View(group) => group,
+                        Group::Ways(ways) => {
+                            kinds[1] |= !ways.is_empty();
+                            continue;
+                        }
+                    };
+                    kinds[1] |= !group.ways.is_empty();
+                    for_each_node(
+                        &block,
+                        Group::View(group),
+                        false,
+                        &mut pairs,
+                        |node, _, _| {
+                            kinds[0] = true;
+                            out.nodes += 1;
+                            let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
+                            if out.runs.last().is_none_or(|last| last.1 != shard) {
+                                out.runs.push((node.id, shard));
+                            }
+                            Ok(())
+                        },
+                    )?;
+                    for relation in group.relations.iter() {
+                        kinds[2] = true;
+                        block.tag_pairs(&relation.keys, &relation.vals, &mut pairs)?;
+                        let area = is_area_relation(&TagsRef::new(&pairs, Repeat::FirstWins));
+                        relation_members(&block, relation, false, &mut members)?;
+                        let local = out.ids.len() as u32;
+                        out.ids.push(relation.id);
+                        out.area.push(area);
+                        for member in &members {
+                            match member.member_type {
+                                RelationMemberType::Way => {
+                                    out.member_ways.push(member.id);
+                                    if area {
+                                        out.area_ways.push((member.id, local));
+                                    }
+                                }
+                                RelationMemberType::Node if area => {
+                                    out.area_nodes.push((member.id, local));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                out.kinds.push(kinds);
+            }
+            Ok((window.to_vec(), out))
+        },
+        |(window, out)| {
+            for (location, kinds) in window.iter().zip(&out.kinds) {
+                for kind in 0..3 {
+                    if kinds[kind] {
+                        lists[kind].push(*location);
+                    }
+                }
+            }
+            report.nodes += out.nodes;
+            for (start, shard) in out.runs {
+                if run_shards.last() != Some(&shard) {
+                    starts.push(start);
+                    run_shards.push(shard);
+                }
+            }
+            let base = relation_ids.len() as u32;
+            relation_ids.extend(out.ids);
+            relation_area.extend(out.area);
+            area_ways.extend(out.area_ways.into_iter().map(|(w, r)| (w, r + base)));
+            area_nodes.extend(out.area_nodes.into_iter().map(|(n, r)| (n, r + base)));
+            member_ways.extend(out.member_ways);
+            Ok(())
+        },
+    )?;
+    let [node_blobs, mut way_blobs, relation_blobs] = lists;
+    if classified {
+        way_blobs = index.blobs_containing(ObjectKind::Way).copied().collect();
+    }
+    area_ways.sort_unstable();
+    area_nodes.sort_unstable();
+    member_ways.sort_unstable();
+    member_ways.dedup();
+    let relation_index: HashMap<i64, u32> = relation_ids
+        .iter()
+        .enumerate()
+        .map(|(index, id)| (*id, index as u32))
+        .collect();
+    report.relations = relation_ids.len() as u64;
+    report.area_relations = relation_area.iter().filter(|a| **a).count() as u64;
+    let node_map = NodeMap::new(starts, run_shards);
+    report.node_runs = node_map.runs;
+    lap(&mut report, "nodes and relations: map");
+
+    // Pass 3: ways. Each area relation's shards, from its member ways'.
+    progress("ways: shards");
+    let mut relation_masks = vec![0u64; relation_ids.len()];
+    let area_ways = &area_ways;
+    let node_map = &node_map;
+    for_windows(
+        &way_blobs,
+        WINDOW,
+        |_, window| {
+            let mut out: Vec<(u32, u64)> = Vec::new();
+            let mut ways = 0u64;
+            let mut node_ids = Vec::new();
+            let mut node_shards = Vec::new();
+            let mut inflater = flate2::Decompress::new(true);
+            for location in window {
+                let bytes = split_encode::read_block(map, location, &mut inflater)?;
+                let block = Block::decode_with(&bytes, Decoding::Wire)?;
+                for way in ways_of(&block) {
+                    ways += 1;
+                    // Only area relation member ways matter here; the
+                    // write pass counts the ways that cross.
+                    let id = way.id();
+                    let first = area_ways.partition_point(|(w, _)| *w < id);
+                    if area_ways.get(first).is_none_or(|(w, _)| *w != id) {
+                        continue;
+                    }
+                    way.node_ids(&block, &mut node_ids)?;
+                    node_map.get_many(&node_ids, &mut node_shards);
+                    let mask = node_shards
+                        .iter()
+                        .flatten()
+                        .fold(0u64, |mask, shard| mask | bit(*shard));
+                    for (_, relation) in area_ways[first..].iter().take_while(|(w, _)| *w == id) {
+                        out.push((*relation, mask));
+                    }
+                }
+            }
+            Ok((out, ways))
+        },
+        |(out, ways)| {
+            report.ways += ways;
+            for (relation, mask) in out {
+                relation_masks[relation as usize] |= mask;
+            }
+            Ok(())
+        },
+    )?;
+    report.area_relations_crossing = relation_masks
+        .iter()
+        .zip(&relation_area)
+        .filter(|(mask, area)| **area && mask.count_ones() > 1)
+        .count() as u64;
+    lap(&mut report, "ways: shards");
+
+    // Pass 4: ways again, written. Records the nodes each shard needs from
+    // other shards and the shards of every relation member way.
+    progress("ways: write");
+    let mut ways_section = Section::create(
+        (0..shards)
+            .map(|shard| dir.join(format!(".shard-{shard:02}.ways")))
+            .collect(),
+    )?;
+    let mut needs: Vec<(i64, u64)> = Vec::new();
+    let mut member_way_masks: Vec<(i64, u64)> = Vec::new();
+    let relation_masks_ref = &relation_masks;
+    let member_ways_ref = &member_ways;
+    struct WaysWindow {
+        frames: ShardFrames,
+        needs: Vec<(i64, u64)>,
+        member_masks: Vec<(i64, u64)>,
+        written: Vec<u64>,
+        extra: u64,
+        for_relations: u64,
+        crossing: u64,
+    }
+    for_windows(
+        &way_blobs,
+        WINDOW,
+        |_, window| {
+            let bytes = inflate_window(map, window)?;
+            let blocks = bytes
+                .iter()
+                .map(|bytes| Block::decode_with(bytes, Decoding::Wire))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut framer = Framer::new(compression);
+            let mut encoders: Vec<ShardEncoder<'_>> =
+                (0..shards).map(|_| ShardEncoder::new(Kind::Ways)).collect();
+            let mut out = WaysWindow {
+                frames: Vec::new(),
+                needs: Vec::new(),
+                member_masks: Vec::new(),
+                written: vec![0; shards],
+                extra: 0,
+                for_relations: 0,
+                crossing: 0,
+            };
+            let mut node_ids: Vec<i64> = Vec::new();
+            let mut node_shards: Vec<Option<u16>> = Vec::new();
+            let mut pairs = Vec::new();
+            let mut tags = Vec::new();
+            let mut refs = Vec::new();
+            for block in &blocks {
+                for way in ways_of(block) {
+                    let way_id = way.id();
+                    way.node_ids(block, &mut node_ids)?;
+                    node_map.get_many(&node_ids, &mut node_shards);
+                    let touched = node_shards
+                        .iter()
+                        .flatten()
+                        .fold(0u64, |mask, shard| mask | bit(*shard));
+                    let first = area_ways.partition_point(|(w, _)| *w < way_id);
+                    let completes = area_ways[first..]
+                        .iter()
+                        .take_while(|(w, _)| *w == way_id)
+                        .fold(0u64, |mask, (_, r)| mask | relation_masks_ref[*r as usize]);
+                    if touched.count_ones() > 1 {
+                        out.crossing += 1;
+                    }
+                    let mask = touched | completes;
+                    if mask == 0 {
+                        continue;
+                    }
+                    out.extra += u64::from(mask.count_ones() - 1);
+                    out.for_relations += u64::from((completes & !touched).count_ones());
+                    for (id, shard) in node_ids.iter().zip(&node_shards) {
+                        let foreign = match shard {
+                            Some(shard) => mask & !bit(*shard),
+                            None => 0,
+                        };
+                        if foreign != 0 {
+                            out.needs.push((*id, foreign));
+                        }
+                    }
+                    if member_ways_ref.binary_search(&way_id).is_ok() {
+                        out.member_masks.push((way_id, mask));
+                    }
+                    for shard in each(mask) {
+                        out.written[shard] += 1;
+                    }
+                    if options.dry_run {
+                        continue;
+                    }
+                    way.tags(block, &mut pairs)?;
+                    split_encode::normalize_tags(&pairs, Repeat::FirstWins, &mut tags);
+                    split_encode::encode_refs(&node_ids, &mut refs);
+                    for shard in each(mask) {
+                        encoders[shard].way(&mut framer, way_id, &tags, &refs)?;
+                    }
+                }
+            }
+            out.frames = encoders
+                .iter_mut()
+                .map(|encoder| encoder.finish(&mut framer))
+                .collect::<Result<_, _>>()?;
+            Ok(out)
+        },
+        |out| {
+            ways_section.write(out.frames)?;
+            needs.extend(out.needs);
+            member_way_masks.extend(out.member_masks);
+            for (shard, written) in out.written.iter().enumerate() {
+                report.shards[shard].ways += written;
+            }
+            report.way_copies_extra += out.extra;
+            report.way_copies_for_relations += out.for_relations;
+            report.ways_crossing += out.crossing;
+            Ok(())
+        },
+    )?;
+    let ways_paths: Vec<PathBuf> = ways_section
+        .finish()?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    // Area relation member nodes go to every shard of the relation.
+    for (node, relation) in &area_nodes {
+        let mask = relation_masks[*relation as usize];
+        if mask != 0 {
+            needs.push((*node, mask));
+        }
+    }
+    needs.sort_unstable_by_key(|(id, _)| *id);
+    needs.dedup_by(|later, earlier| {
+        if later.0 == earlier.0 {
+            earlier.1 |= later.1;
+            true
+        } else {
+            false
+        }
+    });
+    lap(&mut report, "ways: write");
+    {
+        let size = |len: usize, each: usize| (len * each) as u64;
+        report.held = vec![
+            ("node map".into(), node_map.bytes()),
+            ("foreign node needs".into(), size(needs.len(), 16)),
+            (
+                "area relation member ways".into(),
+                size(area_ways.len(), 16),
+            ),
+            (
+                "area relation member nodes".into(),
+                size(area_nodes.len(), 16),
+            ),
+            ("relation member ways".into(), size(member_ways.len(), 8)),
+            (
+                "relation member way shards".into(),
+                size(member_way_masks.len(), 16),
+            ),
+            (
+                "relation ids, index and shards".into(),
+                size(relation_ids.len(), 8 + 1 + 8 + 16),
+            ),
+        ];
+    }
+    if options.dry_run {
+        report.node_copies_extra = needs.iter().map(|(_, m)| u64::from(m.count_ones())).sum();
+        for path in ways_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        return Ok(report);
+    }
+
+    // Pass 5: nodes again, written to their shard and the shards needing
+    // them, straight into the shard files after their headers.
+    progress("nodes: write");
+    let boxes = layout.boxes();
+    let mut shard_files = Section::create(
+        (0..shards)
+            .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
+            .collect(),
+    )?;
+    for (shard, area) in boxes.iter().enumerate() {
+        let header = shard_header(index.header(), Some(*area));
+        let blob = Blob {
+            raw_size: None,
+            data: Some(BlobData::Raw(encode_header(&header))),
+        };
+        shard_files.files[shard]
+            .write_all(&frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))
+            .map_err(|error| error.to_string())?;
+    }
+    let needs_ref = &needs;
+    for_windows(
+        &node_blobs,
+        WINDOW,
+        |_, window| {
+            let bytes = inflate_window(map, window)?;
+            let blocks = bytes
+                .iter()
+                .map(|bytes| Block::decode(bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut framer = Framer::new(compression);
+            let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
+                .map(|_| ShardEncoder::new(Kind::Nodes))
+                .collect();
+            let mut own = vec![0u64; shards];
+            let mut foreign = vec![0u64; shards];
+            let mut at: Option<usize> = None;
+            let mut pairs = Vec::new();
+            let mut tags = Vec::new();
+            for block in &blocks {
+                for group in block.each_group() {
+                    for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
+                        let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
+                        let mut position = *at.get_or_insert_with(|| {
+                            needs_ref.partition_point(|(id, _)| *id < node.id)
+                        });
+                        while position < needs_ref.len() && needs_ref[position].0 < node.id {
+                            position += 1;
+                        }
+                        at = Some(position);
+                        let need = match needs_ref.get(position) {
+                            Some((id, mask)) if *id == node.id => *mask & !bit(shard),
+                            _ => 0,
+                        };
+                        own[usize::from(shard)] += 1;
+                        split_encode::normalize_tags(pairs, repeat, &mut tags);
+                        let (id, lat, lon) = (node.id, node.decimicro_lat, node.decimicro_lon);
+                        for other in each(need) {
+                            foreign[other] += 1;
+                            encoders[other].node(&mut framer, id, lat, lon, &tags)?;
+                        }
+                        encoders[usize::from(shard)].node(&mut framer, id, lat, lon, &tags)
+                    })?;
+                }
+            }
+            let frames = encoders
+                .iter_mut()
+                .map(|encoder| encoder.finish(&mut framer))
+                .collect::<Result<ShardFrames, _>>()?;
+            Ok((frames, own, foreign))
+        },
+        |(frames, own, foreign)| {
+            shard_files.write(frames)?;
+            for shard in 0..shards {
+                report.shards[shard].nodes_own += own[shard];
+                report.shards[shard].nodes_foreign += foreign[shard];
+                report.node_copies_extra += foreign[shard];
+            }
+            Ok(())
+        },
+    )?;
+    lap(&mut report, "nodes: write");
+
+    // The ways go after the nodes: the kernel appends them in the
+    // background while the relations are encoded, into files of their own.
+    let joining = std::thread::spawn(move || -> Result<Section, String> {
+        let mut shard_files = shard_files;
+        shard_files.append_all(&ways_paths)?;
+        Ok(shard_files)
+    });
+
+    // Pass 6: relations again, written to the shards of their members.
+    progress("relations: write");
+    let mut relations_section = Section::create(
+        (0..shards)
+            .map(|shard| dir.join(format!(".shard-{shard:02}.relations")))
+            .collect(),
+    )?;
+    member_way_masks.sort_unstable_by_key(|(id, _)| *id);
+    let needs_ref = &needs;
+    let member_way_masks_ref = &member_way_masks;
+    let relation_area_ref = &relation_area;
+    let relation_index_ref = &relation_index;
+    let node_mask = |cursor: &mut MapCursor<'_>, id: i64| -> u64 {
+        let own = cursor.get(id).map_or(0, bit);
+        let need = needs_ref
+            .binary_search_by_key(&id, |(n, _)| *n)
+            .map_or(0, |at| needs_ref[at].1);
+        own | need
+    };
+    // Every relation's own shards first, then its parents', a few rounds.
+    // Relations are numbered in file order, so a window's first number is
+    // the count before it.
+    let mut window_firsts = vec![0usize; relation_blobs.chunks(RELATION_WINDOW).count()];
+    let mut masks: Vec<u64> = Vec::with_capacity(relation_ids.len());
+    let mut children: Vec<(u32, u32)> = Vec::new();
+    let mut first = 0usize;
+    let mut window_number = 0usize;
+    for_windows(
+        &relation_blobs,
+        RELATION_WINDOW,
+        |_, window| {
+            let mut cursor = node_map.cursor();
+            let mut out: Vec<(u64, Vec<i64>)> = Vec::new();
+            let mut inflater = flate2::Decompress::new(true);
+            for location in window {
+                let bytes = split_encode::read_block(map, location, &mut inflater)?;
+                let block = Block::decode(&bytes)?;
+                let mut members = Vec::new();
+                for group in block.groups() {
+                    for relation in group.relations.iter() {
+                        relation_members(&block, relation, false, &mut members)?;
+                        let mut mask = 0u64;
+                        let mut parents_of = Vec::new();
+                        for member in &members {
+                            mask |= match member.member_type {
+                                RelationMemberType::Node => node_mask(&mut cursor, member.id),
+                                RelationMemberType::Way => member_way_masks_ref
+                                    .binary_search_by_key(&member.id, |(w, _)| *w)
+                                    .map_or(0, |at| member_way_masks_ref[at].1),
+                                RelationMemberType::Relation => {
+                                    parents_of.push(member.id);
+                                    0
+                                }
+                            };
+                        }
+                        out.push((mask, parents_of));
+                    }
+                }
+            }
+            Ok(out)
+        },
+        |out| {
+            window_firsts[window_number] = first;
+            window_number += 1;
+            for (mask, members) in out {
+                let index = first;
+                first += 1;
+                let mask = if relation_area_ref[index] && relation_masks[index] != 0 {
+                    relation_masks[index]
+                } else {
+                    mask
+                };
+                masks.push(mask);
+                for member in members {
+                    if let Some(child) = relation_index_ref.get(&member) {
+                        children.push((index as u32, *child));
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    for _ in 0..3 {
+        for (parent, child) in &children {
+            masks[*parent as usize] |= masks[*child as usize];
+        }
+    }
+    let mut global = options
+        .relations_file
+        .then(|| -> Result<BufWriter<File>, String> {
+            let path = dir.join("relations.osm.pbf");
+            let mut file = BufWriter::new(
+                File::create(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+            );
+            let header = frame_blob(
+                BLOB_TYPE_HEADER,
+                &Blob {
+                    raw_size: None,
+                    data: Some(BlobData::Raw(encode_header(&shard_header(
+                        index.header(),
+                        None,
+                    )))),
+                }
+                .encode_to_vec(),
+            );
+            file.write_all(&header).map_err(|error| error.to_string())?;
+            Ok(file)
+        })
+        .transpose()?;
+    let masks_ref = &masks;
+    let window_firsts_ref = &window_firsts;
+    let want_global = global.is_some();
+    struct RelationsWindow {
+        frames: ShardFrames,
+        global: Vec<Vec<u8>>,
+        written: Vec<u64>,
+        extra: u64,
+    }
+    for_windows(
+        &relation_blobs,
+        RELATION_WINDOW,
+        |number, window| {
+            let mut next = window_firsts_ref[number];
+            let bytes = inflate_window(map, window)?;
+            let blocks = bytes
+                .iter()
+                .map(|bytes| Block::decode(bytes))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut framer = Framer::new(compression);
+            let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
+                .map(|_| ShardEncoder::new(Kind::Relations))
+                .collect();
+            let mut all = ShardEncoder::new(Kind::Relations);
+            let mut out = RelationsWindow {
+                frames: Vec::new(),
+                global: Vec::new(),
+                written: vec![0u64; shards],
+                extra: 0,
+            };
+            let mut pairs = Vec::new();
+            let mut tags = Vec::new();
+            let mut members = Vec::new();
+            let (mut memids, mut types) = (Vec::new(), Vec::new());
+            for block in &blocks {
+                for group in block.groups() {
+                    for relation in group.relations.iter() {
+                        let mask = masks_ref[next];
+                        next += 1;
+                        out.extra += u64::from(mask.count_ones().saturating_sub(1));
+                        if mask == 0 && !want_global {
+                            continue;
+                        }
+                        relation_members(block, relation, true, &mut members)?;
+                        block.tag_pairs(&relation.keys, &relation.vals, &mut pairs)?;
+                        split_encode::normalize_tags(&pairs, Repeat::FirstWins, &mut tags);
+                        for shard in each(mask) {
+                            out.written[shard] += 1;
+                            encoders[shard].relation(
+                                &mut framer,
+                                relation.id,
+                                &tags,
+                                &members,
+                                &mut memids,
+                                &mut types,
+                            )?;
+                        }
+                        if want_global {
+                            all.relation(
+                                &mut framer,
+                                relation.id,
+                                &tags,
+                                &members,
+                                &mut memids,
+                                &mut types,
+                            )?;
+                        }
+                    }
+                }
+            }
+            out.frames = encoders
+                .iter_mut()
+                .map(|encoder| encoder.finish(&mut framer))
+                .collect::<Result<_, _>>()?;
+            out.global = all.finish(&mut framer)?;
+            Ok(out)
+        },
+        |out| {
+            relations_section.write(out.frames)?;
+            if let Some(file) = global.as_mut() {
+                for frame in out.global {
+                    file.write_all(&frame).map_err(|error| error.to_string())?;
+                }
+            }
+            for (shard, written) in out.written.iter().enumerate() {
+                report.shards[shard].relations += written;
+            }
+            report.relation_copies_extra += out.extra;
+            Ok(())
+        },
+    )?;
+    if let Some(mut file) = global.take() {
+        file.flush().map_err(|error| error.to_string())?;
+    }
+    let relations_paths: Vec<PathBuf> = relations_section
+        .finish()?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    lap(&mut report, "relations: write");
+
+    // The relations after the ways.
+    progress("join");
+    let mut shard_files = joining
+        .join()
+        .map_err(|_| "appending the ways failed".to_string())??;
+    shard_files.append_all(&relations_paths)?;
+    for (shard, (path, bytes)) in shard_files.finish()?.into_iter().enumerate() {
+        report.shards[shard].bytes = bytes;
+        report.output_bytes += bytes;
+        report.paths.push(path);
+        let b = boxes[shard];
+        report.boxes.push([
+            f64::from(b[0]) * 1e-7,
+            f64::from(b[1]) * 1e-7,
+            f64::from(b[2]) * 1e-7,
+            f64::from(b[3]) * 1e-7,
+        ]);
+    }
+    lap(&mut report, "join");
+    Ok(report)
+}
+
+/// A shard's header: the input's, with the shard's box cut to the input's.
+fn shard_header(input: &crate::blob_index::PbfFileHeader, area: Option<[i32; 4]>) -> Header {
+    let nano = |decimicro: i32| i64::from(decimicro) * 100;
+    let bbox = match (area, input.bounds) {
+        (Some(area), Some(bounds)) => {
+            let deg = |v: f64| (v * 1e7).round() as i32;
+            Some([
+                nano(area[0].max(deg(bounds.west))),
+                nano(area[1].max(deg(bounds.south))),
+                nano(area[2].min(deg(bounds.east))),
+                nano(area[3].min(deg(bounds.north))),
+            ])
+        }
+        (Some(area), None) => Some([nano(area[0]), nano(area[1]), nano(area[2]), nano(area[3])]),
+        (None, bounds) => bounds.map(|b| {
+            let n = |v: f64| (v * 1e9).round() as i64;
+            [n(b.west), n(b.south), n(b.east), n(b.north)]
+        }),
+    };
+    Header {
+        bbox,
+        required_features: vec!["OsmSchema-V0.6".into(), "DenseNodes".into()],
+        optional_features: vec!["Sort.Type_then_ID".into()],
+        writing_program: Some("osm-pbf-ingest split (experiment)".into()),
+        source: input.source.clone(),
+        replication_timestamp: input.replication_timestamp,
+        replication_sequence_number: input.replication_sequence_number,
+        replication_base_url: input.replication_base_url.clone(),
+    }
+}
+
+/// Experiment: a node histogram on 0.05 degree cells from every `stride`th
+/// node blob, for [`ShardLayout::balanced`]. Returns the cells and the share
+/// of node blobs read.
+pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)>, String> {
+    let mut index = PbfBlobIndex::scan(input).map_err(|error| error.to_string())?;
+    let summary = index.classify(input).map_err(|error| error.to_string())?;
+    let _ = summary;
+    let file = File::open(input).map_err(|error| format!("{}: {error}", input.display()))?;
+    // SAFETY: read only, for the duration of this call.
+    let map =
+        unsafe { Mmap::map(&file) }.map_err(|error| format!("{}: {error}", input.display()))?;
+    let map = &map[..];
+    let blobs: Vec<BlobLocation> = index
+        .blobs_containing(ObjectKind::Node)
+        .step_by(stride.max(1))
+        .copied()
+        .collect();
+    let counts: Vec<HashMap<(i32, i32), u64>> = blobs
+        .par_iter()
+        .map(|location| -> Result<HashMap<(i32, i32), u64>, String> {
+            let mut cells = HashMap::default();
+            let bytes = read_block(map, location)?;
+            let block = Block::decode(&bytes)?;
+            let mut pairs = Vec::new();
+            for group in block.groups() {
+                for_each_node(
+                    &block,
+                    Group::View(group),
+                    false,
+                    &mut pairs,
+                    |node, _, _| {
+                        let cell = (
+                            (i64::from(node.decimicro_lat).div_euclid(CELL)) as i32,
+                            (i64::from(node.decimicro_lon).div_euclid(CELL)) as i32,
+                        );
+                        *cells.entry(cell).or_insert(0) += 1;
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(cells)
+        })
+        .collect::<Result<_, _>>()?;
+    let mut total: HashMap<(i32, i32), u64> = HashMap::default();
+    for cells in counts {
+        for (cell, count) in cells {
+            *total.entry(cell).or_insert(0) += count;
+        }
+    }
+    Ok(total
+        .into_iter()
+        .map(|((lat, lon), count)| {
+            let centre = |c: i32| (i64::from(c) * CELL + CELL / 2) as i32;
+            (centre(lat), centre(lon), count)
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_map_lookups_match_a_plain_search() {
+        // Runs spread over many buckets, some sharing one, some far apart.
+        let mut starts = vec![1, 2, 4_000, 4_095, 4_096, 9_000, 1 << 20, (1 << 20) + 5];
+        starts.extend((0..200).map(|i| (3 << 20) + i * 977));
+        let shards: Vec<u16> = (0..starts.len()).map(|i| (i % 7) as u16).collect();
+        let map = NodeMap::new(starts.clone(), shards.clone());
+        let plain = |id: i64| {
+            let index = starts.partition_point(|start| *start <= id);
+            (index > 0).then(|| shards[index - 1])
+        };
+        let mut cursor = map.cursor();
+        let mut ids: Vec<i64> = vec![0, 1, 3, 4_095, 4_096, 4_097, 8_191, 8_192, 1 << 21];
+        ids.extend((0..5_000).map(|i| (i * 7_919) % ((4 << 20) + 50_000)));
+        ids.extend((0..2_000).map(|i| (3 << 20) + i * 97));
+        for id in ids {
+            assert_eq!(cursor.get(id), plain(id), "id {id}");
+        }
+    }
+
+    #[test]
+    fn the_flat_locator_matches_the_layout() {
+        let mut state = 7u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let histogram: Vec<(i32, i32, u64)> = (0..2_000)
+            .map(|_| {
+                let (lat, lon, count) = (next() % 40, next() % 60, next() % 1_000);
+                let centre = |cell: u64| (cell as i64 * CELL + CELL / 2) as i32;
+                (centre(lat) + 470_000_000, centre(lon) + 50_000_000, count)
+            })
+            .collect();
+        for shards in [1, 2, 3, 16, 64] {
+            let layout = ShardLayout::balanced(&histogram, shards);
+            let locator = layout.locator();
+            for _ in 0..20_000 {
+                let lat = (next() % 1_800_000_000) as i32 - 900_000_000;
+                let lon = (next() % 3_600_000_000) as i64 - 1_800_000_000;
+                let lon = lon as i32;
+                assert_eq!(locator.shard(lat, lon), layout.shard(lat, lon));
+                // On a cut.
+                let near = 470_000_000 + (next() % 40) as i32 * CELL as i32;
+                assert_eq!(locator.shard(near, near), layout.shard(near, near));
+            }
+        }
+    }
+
+    #[test]
+    fn node_map_edge_cases_match_a_plain_search() {
+        let cases: Vec<Vec<i64>> = vec![
+            vec![],
+            vec![0],
+            vec![5],
+            vec![4_096, 8_191, 8_192],
+            // Long buckets, searched rather than scanned.
+            (0..300).map(|i| 4_096 * 3 + i * 13).collect(),
+            // Negative ids and unsorted starts keep the plain search.
+            vec![-50, -3, 10, 70_000],
+            vec![10, 5, 7_000],
+        ];
+        for starts in cases {
+            let shards: Vec<u16> = (0..starts.len()).map(|i| (i % 5) as u16).collect();
+            let map = NodeMap::new(starts.clone(), shards.clone());
+            let plain = |id: i64| {
+                let index = starts.partition_point(|start| *start <= id);
+                (index > 0).then(|| shards[index - 1])
+            };
+            for id in (-100..20_000).chain([1 << 40, i64::MAX, i64::MIN]) {
+                assert_eq!(map.get(id), plain(id), "{starts:?} id {id}");
+            }
+        }
+    }
+}

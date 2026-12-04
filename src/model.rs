@@ -18,7 +18,138 @@ pub struct NormalizedRelationMember {
     pub member_type: RelationMemberType,
     pub member_id: i64,
     #[serde(default)]
-    pub role: String,
+    pub role: Role,
+}
+
+/// A relation member's role, interned for the life of the process: a few
+/// hundred distinct roles fill millions of members, so a member holds a
+/// 4-byte handle (16 bytes in all) rather than a string of its own (40 bytes
+/// and most often an allocation). It reads as the `&str` it stands for.
+///
+/// ```
+/// use osm_pbf_ingest::Role;
+///
+/// let outer = Role::new("outer");
+/// assert_eq!(outer, "outer");
+/// assert_eq!(outer, Role::from(String::from("outer")));
+/// assert!(Role::default().is_empty());
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Role(u32);
+
+/// Every role seen, by handle and by name; the names are leaked, so that a
+/// role reads as `&'static str`. Handle 0 is the empty role.
+struct Roles {
+    names: Vec<&'static str>,
+    handles: std::collections::HashMap<&'static str, u32>,
+}
+
+fn roles() -> &'static std::sync::RwLock<Roles> {
+    static ROLES: std::sync::OnceLock<std::sync::RwLock<Roles>> = std::sync::OnceLock::new();
+    ROLES.get_or_init(|| {
+        std::sync::RwLock::new(Roles {
+            names: vec![""],
+            handles: std::collections::HashMap::from([("", 0)]),
+        })
+    })
+}
+
+impl Role {
+    pub fn new(name: &str) -> Self {
+        if name.is_empty() {
+            return Self(0);
+        }
+        let read = roles()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&handle) = read.handles.get(name) {
+            return Self(handle);
+        }
+        drop(read);
+        let mut roles = roles()
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(&handle) = roles.handles.get(name) {
+            return Self(handle);
+        }
+        let handle = u32::try_from(roles.names.len()).expect("fewer than 2^32 distinct roles");
+        let name: &'static str = Box::leak(name.into());
+        roles.names.push(name);
+        roles.handles.insert(name, handle);
+        Self(handle)
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        if self.0 == 0 {
+            return "";
+        }
+        let roles = roles()
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        roles.names[self.0 as usize]
+    }
+}
+
+impl std::ops::Deref for Role {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for Role {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl From<&str> for Role {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl From<String> for Role {
+    fn from(name: String) -> Self {
+        Self::new(&name)
+    }
+}
+
+impl PartialEq<str> for Role {
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for Role {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl std::fmt::Debug for Role {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), formatter)
+    }
+}
+
+impl std::fmt::Display for Role {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for Role {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for Role {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
+        Ok(Self::new(&name))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -116,5 +247,32 @@ impl NodeBatch {
     pub(crate) fn push(&mut self, node: NormalizedNode) {
         self.estimated_bytes += 24usize.saturating_add(node.tags.len().saturating_mul(64));
         self.nodes.push(node);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_member_holds_its_role_as_a_handle() {
+        assert_eq!(size_of::<NormalizedRelationMember>(), 16);
+        let roles = std::thread::scope(|scope| {
+            let workers = (0..4)
+                .map(|_| scope.spawn(|| ["inner", "outer", "", "stop"].map(Role::new)))
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|w| w.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert!(roles.windows(2).all(|pair| pair[0] == pair[1]));
+        assert_eq!(
+            roles[0].map(|role| role.as_str()),
+            ["inner", "outer", "", "stop"]
+        );
+        let json = serde_json::to_string(&roles[0][1]).unwrap();
+        assert_eq!(json, "\"outer\"");
+        assert_eq!(serde_json::from_str::<Role>(&json).unwrap(), roles[0][1]);
     }
 }

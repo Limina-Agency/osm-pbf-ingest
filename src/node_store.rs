@@ -57,6 +57,24 @@ pub enum NodeStoreStrategy {
     Disk,
 }
 
+/// Tells the kernel a mapped node store is read at random. Lookups jump
+/// around the whole file, and with the default readahead each page fault
+/// reads up to 128 KiB around a 6- or 16-byte record. While the store is in
+/// page cache this changes nothing; once it doesn't fit, readahead evicts
+/// the pages other lookups need. On Poland under a memory limit that left
+/// about 60% of the store cacheable, it cut disk reads from 141 GB to 16 GB
+/// and the read stage from 292 s to 211 s. A failed hint only costs speed.
+pub(crate) fn advise_random_access(map: &Mmap) {
+    #[cfg(unix)]
+    {
+        let _ = map.advise(memmap2::Advice::Random);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = map;
+    }
+}
+
 pub fn choose_node_store_strategy(pbf_bytes: u64, mobile_operational: bool) -> NodeStoreStrategy {
     let threshold = if mobile_operational {
         MOBILE_RAM_STORE_PBF_THRESHOLD_BYTES
@@ -125,6 +143,25 @@ impl NodeLocationStore {
         match self {
             Self::Packed(store) => NodeCursor::Packed(store.cursor()),
             other => NodeCursor::Store(other),
+        }
+    }
+
+    /// The locations of `node_ids` in degrees, `(lat, lng)`, in their order,
+    /// into `out`: what [`get`](Self::get) answers for each, faster for
+    /// many IDs at once than a [`cursor`](Self::cursor).
+    pub fn get_many(&self, node_ids: &[i64], out: &mut Vec<Option<(f64, f64)>>) {
+        out.clear();
+        match self {
+            Self::Packed(store) => {
+                let mut decimicro = Vec::new();
+                store.get_many_decimicro(node_ids, &mut decimicro);
+                out.extend(
+                    decimicro
+                        .into_iter()
+                        .map(|location| location.map(|(lat, lng)| decode_decimicro(lat, lng))),
+                );
+            }
+            other => out.extend(node_ids.iter().map(|&id| other.get(id))),
         }
     }
 
@@ -634,6 +671,7 @@ impl DiskSortedNodeStore {
                     Mmap::map(&output)
                         .map_err(|error| format!("Failed to mmap {:?}: {}", output_path, error))?
                 };
+                advise_random_access(&map);
                 // The unsorted spill is dead once its sorted twin exists, and it
                 // is exactly as large. Dropping it here halves the store's peak
                 // disk footprint, which is the difference between fitting and
@@ -758,10 +796,12 @@ impl DiskSortedNodeStore {
             let map = if bytes == 0 {
                 None
             } else {
-                Some(unsafe {
+                let map = unsafe {
                     Mmap::map(&file)
                         .map_err(|error| format!("Failed to mmap {:?}: {}", path, error))?
-                })
+                };
+                advise_random_access(&map);
+                Some(map)
             };
             sorted_paths.push(path);
             maps.push(map);
@@ -1308,6 +1348,22 @@ mod tests {
         let (lat, lng) = store.get(3).map(decode_lat_lng).unwrap();
         assert!((lat - 50.06143).abs() < 1e-6);
         assert!((lng - 19.93658).abs() < 1e-6);
+    }
+
+    #[test]
+    fn get_many_answers_like_get_for_every_store() {
+        let fixtures = sample_fixtures(3_000);
+        let dir = tempfile::tempdir().unwrap();
+        let base = build_store(dir.path(), &fixtures);
+        let disk = NodeLocationStore::open_disk(&base).unwrap();
+        let ids = (-3..3_200)
+            .chain((0..3_200).rev().step_by(5))
+            .collect::<Vec<i64>>();
+        let mut many = Vec::new();
+        disk.get_many(&ids, &mut many);
+        let expected = ids.iter().map(|&id| disk.get(id)).collect::<Vec<_>>();
+        assert_eq!(many, expected);
+        assert!(many.iter().any(Option::is_some) && many.iter().any(Option::is_none));
     }
 
     #[test]

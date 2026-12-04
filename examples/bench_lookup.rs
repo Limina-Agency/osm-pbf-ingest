@@ -1,5 +1,5 @@
 //! Time pass 1, pass 2's decode, and resolving every way's node locations:
-//! one by one, with a cursor, and against an area with `may_touch` (a box
+//! one by one, with a cursor, many at once, and against an area with `may_touch` (a box
 //! around Zakopane, for the Małopolskie extract).
 //!
 //! Usage: `cargo run --release --example bench_lookup -- <file.osm.pbf> [ram|disk]`
@@ -136,6 +136,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let elapsed = started.elapsed();
     println!(
         "cursor serial   {:>8.1?} ({:.0} ns/ref) found {found}",
+        elapsed,
+        elapsed.as_nanos() as f64 / refs as f64
+    );
+    let started = Instant::now();
+    let mut found = 0usize;
+    let mut ids = Vec::new();
+    let mut located = Vec::new();
+    // A pass 2 block's worth of ways at a time, as the compiler asks.
+    for batch in ways.nodes.chunks(8_000) {
+        ids.clear();
+        batch.iter().for_each(|way| ids.extend_from_slice(way));
+        store.get_many(&ids, &mut located);
+        found += located.iter().flatten().count();
+    }
+    let elapsed = started.elapsed();
+    println!(
+        "get_many        {:>8.1?} ({:.0} ns/ref) found {found}",
         elapsed,
         elapsed.as_nanos() as f64 / refs as f64
     );

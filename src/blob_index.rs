@@ -43,7 +43,7 @@ const MAX_BLOB_HEADER_BYTES: u32 = 64 * 1024;
 /// Upper bound on a blob payload. The spec caps uncompressed blobs at 32 MiB;
 /// we allow generous headroom and still refuse absurd values, because this
 /// number is used to seek and a corrupt one would send us past EOF.
-const MAX_BLOB_PAYLOAD_BYTES: i32 = 64 * 1024 * 1024;
+pub(crate) const MAX_BLOB_PAYLOAD_BYTES: i32 = 64 * 1024 * 1024;
 
 const BLOB_TYPE_HEADER: &str = "OSMHeader";
 const BLOB_TYPE_DATA: &str = "OSMData";
