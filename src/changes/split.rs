@@ -845,6 +845,8 @@ pub fn split_pbf(
     // The index scan hops from blob header to blob header, which defeats
     // the kernel's readahead on a cold file (Poland: 36 s instead of 2 s);
     // every pass reads the whole file anyway, so ask for all of it now.
+    // memmap2 has no advice outside Unix.
+    #[cfg(unix)]
     let _ = map.advise(memmap2::Advice::WillNeed);
     let mut index = PbfBlobIndex::scan(input).map_err(|error| error.to_string())?;
     let summary = index.classify(input).map_err(|error| error.to_string())?;
