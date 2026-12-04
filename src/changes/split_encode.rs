@@ -472,6 +472,12 @@ pub(super) fn read_block(
         Some(BlobDataView::Raw(raw)) => Ok(raw.to_vec()),
         Some(BlobDataView::ZlibData(data)) => {
             let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+            if expected > 0
+                && expected <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize
+                && let Some(out) = inflate_declared(data, expected)
+            {
+                return Ok(out);
+            }
             let mut out = Vec::with_capacity(
                 expected.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1,
             );
@@ -501,6 +507,23 @@ pub(super) fn read_block(
             location.payload_offset
         )),
     }
+}
+
+thread_local! {
+    static DEFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+        std::cell::RefCell::new(libdeflater::Decompressor::new());
+}
+
+/// Inflates a zlib stream whose inflated size the blob declares, in one
+/// call. `None` when the stream doesn't inflate to exactly that size (a
+/// wrong `raw_size`, or a corrupt stream), for the streaming inflater to
+/// handle or report.
+fn inflate_declared(data: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; expected];
+    let wrote = DEFLATE
+        .with(|deflate| deflate.borrow_mut().zlib_decompress(data, &mut out))
+        .ok()?;
+    (wrote == expected).then_some(out)
 }
 
 /// A blob's block, or word that it holds only ways.
