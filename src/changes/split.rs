@@ -782,6 +782,7 @@ fn is_area_relation(tags: &TagsRef<'_>) -> bool {
 fn for_windows<T: Send>(
     blobs: &[BlobLocation],
     size: usize,
+    release: &(dyn Fn(&[BlobLocation]) + Sync),
     work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
     mut sink: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -812,6 +813,7 @@ fn for_windows<T: Send>(
                                 break;
                             }
                             let outcome = work(number, windows[number]);
+                            release(windows[number]);
                             if results.send((number, outcome)).is_err() {
                                 break;
                             }
@@ -887,6 +889,30 @@ fn ways_of<'b, 'a>(block: &'b Block<'a>) -> impl Iterator<Item = WayRef<'b, 'a>>
 }
 
 /// A window's blocks, inflated.
+/// Lets the kernel drop the mapped pages of blobs already read. Under a
+/// cgroup memory limit smaller than the extract, the pages a process still
+/// maps are reclaimed late, while the page cache they turn back into goes
+/// first (Europe in 8 GiB: killed with 4.8 GB anonymous and 3.3 GB of the
+/// input mapped).
+fn release_blobs(map: &Mmap, window: &[BlobLocation]) {
+    #[cfg(unix)]
+    if let (Some(first), Some(last)) = (window.first(), window.last()) {
+        let start = first.payload_offset as usize;
+        let end = last.payload_offset as usize + last.payload_len as usize;
+        // SAFETY: the mapping is private and never written, so a page
+        // dropped here is read back from the file if it is touched again.
+        let _ = unsafe {
+            map.unchecked_advise_range(
+                memmap2::UncheckedAdvice::DontNeed,
+                start,
+                end.saturating_sub(start),
+            )
+        };
+    }
+    #[cfg(not(unix))]
+    let _ = (map, window);
+}
+
 fn inflate_window(map: &[u8], window: &[BlobLocation]) -> Result<Vec<Vec<u8>>, String> {
     let mut inflater = flate2::Decompress::new(true);
     window
@@ -1047,6 +1073,7 @@ pub fn split_pbf(
     let _ = map.advise(memmap2::Advice::WillNeed);
     let mut index = PbfBlobIndex::scan(input).map_err(|error| error.to_string())?;
     let summary = index.classify(input).map_err(|error| error.to_string())?;
+    let release = |window: &[BlobLocation]| release_blobs(&map, window);
     let map = &map[..];
     // A file not declared sorted (openstreetmap.fr extracts) has every blob
     // looked at in the first pass; a sorted one only its node and relation
@@ -1103,6 +1130,7 @@ pub fn split_pbf(
     for_windows(
         &first_blobs,
         WINDOW,
+        &release,
         |_, window| {
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
@@ -1225,6 +1253,7 @@ pub fn split_pbf(
     for_windows(
         &way_blobs,
         WINDOW,
+        &release,
         |_, window| {
             let mut out: Vec<(u32, u64)> = Vec::new();
             let mut ways = 0u64;
@@ -1295,6 +1324,7 @@ pub fn split_pbf(
     for_windows(
         &way_blobs,
         WINDOW,
+        &release,
         |_, window| {
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
@@ -1460,6 +1490,7 @@ pub fn split_pbf(
     for_windows(
         &node_blobs,
         WINDOW,
+        &release,
         |_, window| {
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
@@ -1549,6 +1580,7 @@ pub fn split_pbf(
     for_windows(
         &relation_blobs,
         RELATION_WINDOW,
+        &release,
         |_, window| {
             let mut cursor = node_map.cursor();
             let mut out: Vec<(u64, Vec<i64>)> = Vec::new();
@@ -1638,6 +1670,7 @@ pub fn split_pbf(
     for_windows(
         &relation_blobs,
         RELATION_WINDOW,
+        &release,
         |number, window| {
             let mut next = window_firsts_ref[number];
             let bytes = inflate_window(map, window)?;
