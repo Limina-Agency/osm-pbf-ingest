@@ -494,9 +494,10 @@ impl NodeMapBuilder {
                 plain: Some((starts, shards)),
             };
         }
+        // No shrink_to_fit: capacity past the length was never written, so it
+        // holds no memory, while shrinking can copy the whole map (Europe:
+        // 1.3 GiB more for a moment at the end of the first pass).
         self.heads.push(self.entries.len() as u32);
-        self.heads.shrink_to_fit();
-        self.entries.shrink_to_fit();
         NodeMap {
             heads: self.heads,
             entries: self.entries,
