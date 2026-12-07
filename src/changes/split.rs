@@ -43,6 +43,7 @@ use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Node or way blobs one task decodes together: about a block's worth of
@@ -614,106 +615,133 @@ impl MapCursor<'_> {
     }
 }
 
-/// Ids, each with a set of shards: the ids in order, and for each the
-/// number of its set in a table of the distinct sets, which are few (sets
-/// of neighbouring shards). An id takes 10 bytes where an id and a mask
-/// took 16, or 8 for each of its shards as `id << 6 | shard` (at 64 shards
-/// a node another shard needs goes to 2.6 shards on average).
-struct IdMasks {
-    ids: Vec<i64>,
-    sets: Sets,
+/// The distinct shard sets of a split, numbered as they are first met.
+/// They are few (sets of neighbouring shards), so an id and its set fit one
+/// word ([`IdMasks`]). Shared by the window workers, each with a cache.
+struct SetTable {
+    sets: Mutex<(HashMap<u64, u16>, Vec<u64>)>,
 }
 
-enum Sets {
-    Numbered {
-        numbers: Vec<u16>,
-        table: Vec<u64>,
-    },
-    /// More distinct sets than a `u16` numbers: each id's mask.
-    Masks(Vec<u64>),
-}
-
-impl IdMasks {
-    /// The pairs of every chunk, by id, with the masks of an id joined. The
-    /// chunks are moved into a list of their exact total size one at a time,
-    /// so the pairs are held about once rather than twice while a growing
-    /// list doubles.
-    fn from_chunks(chunks: Vec<Vec<(i64, u64)>>) -> Self {
-        let mut pairs = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
-        for chunk in chunks {
-            pairs.extend_from_slice(&chunk);
-        }
-        pairs.sort_unstable_by_key(|(id, _)| *id);
-        pairs.dedup_by(|later, earlier| {
-            if later.0 == earlier.0 {
-                earlier.1 |= later.1;
-                true
-            } else {
-                false
-            }
-        });
-        let ids: Vec<i64> = pairs.iter().map(|(id, _)| *id).collect();
-        let mut table = Vec::new();
-        let mut numbered: HashMap<u64, u16> = HashMap::default();
-        let mut numbers = Vec::with_capacity(pairs.len());
-        for (_, mask) in &pairs {
-            let next = table.len();
-            let number = *numbered.entry(*mask).or_insert_with(|| {
-                table.push(*mask);
-                next as u16
-            });
-            if table.len() > usize::from(u16::MAX) {
-                return Self {
-                    ids,
-                    sets: Sets::Masks(pairs.iter().map(|(_, mask)| *mask).collect()),
-                };
-            }
-            numbers.push(number);
-        }
+impl SetTable {
+    fn new() -> Self {
         Self {
-            ids,
-            sets: Sets::Numbered { numbers, table },
+            sets: Mutex::new((HashMap::default(), Vec::new())),
         }
     }
 
+    fn number(&self, mask: u64) -> Result<u16, String> {
+        let mut sets = self.sets.lock().expect("shard sets");
+        let (numbers, masks) = &mut *sets;
+        if let Some(number) = numbers.get(&mask) {
+            return Ok(*number);
+        }
+        let number = u16::try_from(masks.len())
+            .map_err(|_| "more than 65536 distinct shard sets".to_string())?;
+        numbers.insert(mask, number);
+        masks.push(mask);
+        Ok(number)
+    }
+
+    /// [`number`](Self::number) through a worker's own cache.
+    fn number_cached(&self, cache: &mut HashMap<u64, u16>, mask: u64) -> Result<u16, String> {
+        if let Some(number) = cache.get(&mask) {
+            return Ok(*number);
+        }
+        let number = self.number(mask)?;
+        cache.insert(mask, number);
+        Ok(number)
+    }
+
+    fn masks(&self) -> Vec<u64> {
+        self.sets.lock().expect("shard sets").1.clone()
+    }
+}
+
+/// Ids, each with a set of shards: one sorted word per id, the id over the
+/// number of its set in a [`SetTable`]. 8 bytes an id, gathered and held
+/// alike, where an id and a mask took 16 (at 64 shards a node another shard
+/// needs goes to 2.6 shards on average, so a word per shard took 21).
+struct IdMasks {
+    words: Vec<u64>,
+    masks: Vec<u64>,
+}
+
+/// Ids from -2^47 to 2^47 fit a word over a 16-bit set number.
+const ID_BIAS: i64 = 1 << 47;
+
+impl IdMasks {
+    fn word(id: i64, number: u16) -> Result<u64, String> {
+        if !(-ID_BIAS..ID_BIAS).contains(&id) {
+            return Err(format!("id {id} is too large to split"));
+        }
+        Ok(((id + ID_BIAS) as u64) << 16 | u64::from(number))
+    }
+
+    fn id(word: u64) -> i64 {
+        (word >> 16) as i64 - ID_BIAS
+    }
+
+    /// The words of every chunk, by id, with the sets of an id joined. The
+    /// chunks are moved into a list of their exact total size one at a time,
+    /// then sorted and joined in place, so the words are held about once.
+    fn from_chunks(chunks: Vec<Vec<u64>>, table: &SetTable) -> Result<Self, String> {
+        let mut words = Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+        for chunk in chunks {
+            words.extend_from_slice(&chunk);
+        }
+        words.sort_unstable();
+        let mut masks = table.masks();
+        let mut kept = 0usize;
+        for at in 0..words.len() {
+            let word = words[at];
+            if kept > 0 && Self::id(words[kept - 1]) == Self::id(word) {
+                let last = words[kept - 1];
+                let joined = masks[(last & 0xFFFF) as usize] | masks[(word & 0xFFFF) as usize];
+                let number = table.number(joined)?;
+                if usize::from(number) >= masks.len() {
+                    masks = table.masks();
+                }
+                words[kept - 1] = Self::word(Self::id(word), number)?;
+            } else {
+                words[kept] = word;
+                kept += 1;
+            }
+        }
+        words.truncate(kept);
+        Ok(Self { words, masks })
+    }
+
     fn len(&self) -> usize {
-        self.ids.len()
+        self.words.len()
     }
 
     /// The bytes it holds.
     fn bytes(&self) -> u64 {
-        let sets = match &self.sets {
-            Sets::Numbered { numbers, table } => numbers.len() * 2 + table.len() * 8,
-            Sets::Masks(masks) => masks.len() * 8,
-        };
-        (self.ids.len() * 8 + sets) as u64
+        (self.words.len() * 8 + self.masks.len() * 8) as u64
     }
 
     /// Every shard of every id.
     fn pairs(&self) -> u64 {
-        (0..self.len())
-            .map(|at| u64::from(self.mask(at).count_ones()))
+        self.words
+            .iter()
+            .map(|word| u64::from(self.masks[(word & 0xFFFF) as usize].count_ones()))
             .sum()
     }
 
-    fn mask(&self, at: usize) -> u64 {
-        match &self.sets {
-            Sets::Numbered { numbers, table } => table[usize::from(numbers[at])],
-            Sets::Masks(masks) => masks[at],
-        }
+    fn id_at(&self, at: usize) -> i64 {
+        Self::id(self.words[at])
     }
 
     /// The first position whose id is `id` or more.
     fn position(&self, id: i64) -> usize {
-        self.ids.partition_point(|other| *other < id)
+        self.words.partition_point(|word| Self::id(*word) < id)
     }
 
     /// The shards of `id`, from its first position.
     fn mask_from(&self, position: usize, id: i64) -> u64 {
-        if self.ids.get(position) == Some(&id) {
-            self.mask(position)
-        } else {
-            0
+        match self.words.get(position) {
+            Some(word) if Self::id(*word) == id => self.masks[(word & 0xFFFF) as usize],
+            _ => 0,
         }
     }
 
@@ -1308,14 +1336,16 @@ pub fn split_pbf(
             .map(|shard| dir.join(format!(".shard-{shard:02}.ways")))
             .collect(),
     )?;
-    let mut need_chunks: Vec<Vec<(i64, u64)>> = Vec::new();
-    let mut member_mask_chunks: Vec<Vec<(i64, u64)>> = Vec::new();
+    let mut need_chunks: Vec<Vec<u64>> = Vec::new();
+    let mut member_mask_chunks: Vec<Vec<u64>> = Vec::new();
+    let set_table = SetTable::new();
+    let set_table_ref = &set_table;
     let relation_masks_ref = &relation_masks;
     let member_ways_ref = &member_ways;
     struct WaysWindow {
         frames: ShardFrames,
-        needs: Vec<(i64, u64)>,
-        member_masks: Vec<(i64, u64)>,
+        needs: Vec<u64>,
+        member_masks: Vec<u64>,
         written: Vec<u64>,
         extra: u64,
         for_relations: u64,
@@ -1345,6 +1375,7 @@ pub fn split_pbf(
             };
             let mut node_ids: Vec<i64> = Vec::new();
             let mut node_shards: Vec<Option<u16>> = Vec::new();
+            let mut set_cache: HashMap<u64, u16> = HashMap::default();
             let mut pairs = Vec::new();
             let mut tags = Vec::new();
             let mut refs = Vec::new();
@@ -1377,11 +1408,13 @@ pub fn split_pbf(
                             None => 0,
                         };
                         if foreign != 0 {
-                            out.needs.push((*id, foreign));
+                            let number = set_table_ref.number_cached(&mut set_cache, foreign)?;
+                            out.needs.push(IdMasks::word(*id, number)?);
                         }
                     }
                     if member_ways_ref.binary_search(&way_id).is_ok() {
-                        out.member_masks.push((way_id, mask));
+                        let number = set_table_ref.number_cached(&mut set_cache, mask)?;
+                        out.member_masks.push(IdMasks::word(way_id, number)?);
                     }
                     for shard in each(mask) {
                         out.written[shard] += 1;
@@ -1428,15 +1461,16 @@ pub fn split_pbf(
     drop(area_ways_owned);
     drop(member_ways);
     // Area relation member nodes go to every shard of the relation.
-    need_chunks.push(
-        area_nodes
-            .iter()
-            .map(|(node, relation)| (*node, relation_masks[*relation as usize]))
-            .filter(|(_, mask)| *mask != 0)
-            .collect(),
-    );
-    let needs = IdMasks::from_chunks(need_chunks);
-    let member_way_masks = IdMasks::from_chunks(member_mask_chunks);
+    let mut area_node_needs = Vec::new();
+    for (node, relation) in &area_nodes {
+        let mask = relation_masks[*relation as usize];
+        if mask != 0 {
+            area_node_needs.push(IdMasks::word(*node, set_table.number(mask)?)?);
+        }
+    }
+    need_chunks.push(area_node_needs);
+    let needs = IdMasks::from_chunks(need_chunks, &set_table)?;
+    let member_way_masks = IdMasks::from_chunks(member_mask_chunks, &set_table)?;
     lap(&mut report, "ways: write");
     {
         let size = |len: usize, each: usize| (len * each) as u64;
@@ -1511,7 +1545,7 @@ pub fn split_pbf(
                     for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
                         let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
                         let mut position = *at.get_or_insert_with(|| needs_ref.position(node.id));
-                        while position < needs_ref.len() && needs_ref.ids[position] < node.id {
+                        while position < needs_ref.len() && needs_ref.id_at(position) < node.id {
                             position += 1;
                         }
                         at = Some(position);
