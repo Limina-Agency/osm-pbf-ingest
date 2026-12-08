@@ -88,10 +88,12 @@
 //! | [`node_store`] | the node-location stores pass 1 builds: packed (`packed_node_store`) for files sorted by ID, sharded otherwise |
 //! | [`object_lookup`] | finding one object by ID in a sorted file |
 //! | [`changes`] | reading OSM change files and applying them to a PBF, which writes an updated one (`pbf_writer`) |
+//! | [`extract`] | writing the objects of a region, or those a tag filter keeps, as a new PBF |
 
 mod binary_layout;
 pub mod blob_index;
 pub mod changes;
+pub mod extract;
 mod locate;
 mod model;
 pub mod node_store;
