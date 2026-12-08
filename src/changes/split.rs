@@ -1184,6 +1184,8 @@ fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<usize> {
 
 /// The mapped input, read a window at a time.
 struct Input<'m> {
+    // Only `release` reads it, and only on Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
     map: &'m Mmap,
     ahead: &'m ReadAhead,
 }
