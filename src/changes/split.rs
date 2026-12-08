@@ -1215,6 +1215,11 @@ fn relation_members<'s>(
 /// Per shard: the frames a window wrote.
 type ShardFrames = Vec<Vec<Vec<u8>>>;
 
+/// Each shard file's write buffer. Frames are written whole, a block's
+/// worth or less, so a small buffer costs no more writes; two sections are
+/// open at once while the relations are written, 64 files each.
+const SECTION_BUFFER: usize = 256 << 10;
+
 /// One file per shard, buffered.
 struct Section {
     files: Vec<BufWriter<File>>,
@@ -1227,7 +1232,7 @@ impl Section {
         for path in &paths {
             let file =
                 File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            files.push(BufWriter::with_capacity(1 << 20, file));
+            files.push(BufWriter::with_capacity(SECTION_BUFFER, file));
         }
         Ok(Self { files, paths })
     }
