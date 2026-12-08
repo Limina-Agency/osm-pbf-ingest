@@ -314,6 +314,16 @@ impl PbfBlobIndex {
     /// Scan an already-open stream. Split out from [`Self::scan`] so tests can
     /// drive it with an in-memory file.
     pub fn scan_reader<R: Read + Seek>(reader: &mut R) -> Result<Self, PbfScanError> {
+        Self::scan_reader_with(reader, |_| {})
+    }
+
+    /// [`Self::scan_reader`], handing each data blob to `on_data` as soon as
+    /// its frame is read, so that a caller can start on the blobs while the
+    /// rest of the file is still being walked.
+    pub fn scan_reader_with<R: Read + Seek>(
+        reader: &mut R,
+        mut on_data: impl FnMut(&BlobLocation),
+    ) -> Result<Self, PbfScanError> {
         let mut header = None;
         let mut data_blobs = Vec::new();
         let start = reader
@@ -358,11 +368,13 @@ impl PbfBlobIndex {
 
             match blob_header.r#type.as_str() {
                 BLOB_TYPE_DATA => {
-                    data_blobs.push(BlobLocation {
+                    let location = BlobLocation {
                         index: data_blobs.len(),
                         payload_offset,
                         payload_len,
-                    });
+                    };
+                    on_data(&location);
+                    data_blobs.push(location);
                     skip(reader, payload_len, &mut offset, payload_offset)?;
                 }
                 BLOB_TYPE_HEADER => {

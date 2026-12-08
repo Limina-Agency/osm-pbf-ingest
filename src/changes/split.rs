@@ -336,10 +336,30 @@ impl Locator<'_> {
     }
 }
 
+/// Where the shards go.
+#[derive(Debug, Clone)]
+pub enum SplitLayout {
+    /// This layout.
+    Given(ShardLayout),
+    /// [`ShardLayout::balanced`] over a [`node_histogram`] of every
+    /// `stride`th node blob, taken while the file is indexed rather than in a
+    /// pass of its own.
+    Balanced { shards: usize, stride: usize },
+}
+
+impl SplitLayout {
+    fn shards(&self) -> usize {
+        match self {
+            Self::Given(layout) => layout.shards(),
+            Self::Balanced { shards, .. } => *shards,
+        }
+    }
+}
+
 /// How to split.
 #[derive(Debug, Clone)]
 pub struct SplitOptions {
-    pub layout: ShardLayout,
+    pub layout: SplitLayout,
     pub compression: SplitCompression,
     /// Also write every relation into `relations.osm.pbf`, which a sharded
     /// compile reads for the global membership order.
@@ -372,6 +392,8 @@ pub struct SplitReport {
     pub area_relations_crossing: u64,
     pub relation_copies_extra: u64,
     pub shards: Vec<ShardReport>,
+    /// The layout the split used.
+    pub layout: Option<ShardLayout>,
     /// The bytes each structure the split keeps across passes held at its
     /// largest, for working out what a planet split needs.
     pub held: Vec<(String, u64)>,
@@ -811,7 +833,7 @@ fn is_area_relation(tags: &TagsRef<'_>) -> bool {
 fn for_windows<T: Send>(
     blobs: &[BlobLocation],
     size: usize,
-    release: &(dyn Fn(&[BlobLocation]) + Sync),
+    input: &Input<'_>,
     work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
     mut sink: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -828,7 +850,21 @@ fn for_windows<T: Send>(
     }
     let (results, result) = crossbeam_channel::unbounded::<(usize, Result<T, String>)>();
     let next = AtomicUsize::new(0);
-    let (windows, work, next) = (&windows, &work, &next);
+    // The first window not yet asked for.
+    let asked = Mutex::new(0usize);
+    let ask_ahead = |number: usize| {
+        let Ok(mut asked) = asked.lock() else {
+            return;
+        };
+        let from = windows[number][0].payload_offset;
+        while *asked < windows.len()
+            && windows[*asked][0].payload_offset.saturating_sub(from) < PREFETCH
+            && input.prefetch(windows[*asked])
+        {
+            *asked += 1;
+        }
+    };
+    let (windows, work, next, ask_ahead) = (&windows, &work, &next, &ask_ahead);
     std::thread::scope(|scope| {
         scope.spawn(move || {
             rayon::scope(|workers| {
@@ -841,8 +877,9 @@ fn for_windows<T: Send>(
                             if number >= windows.len() {
                                 break;
                             }
+                            ask_ahead(number);
                             let outcome = work(number, windows[number]);
-                            release(windows[number]);
+                            input.release(windows[number]);
                             if results.send((number, outcome)).is_err() {
                                 break;
                             }
@@ -917,29 +954,139 @@ fn ways_of<'b, 'a>(block: &'b Block<'a>) -> impl Iterator<Item = WayRef<'b, 'a>>
     })
 }
 
-/// A window's blocks, inflated.
-/// Lets the kernel drop the mapped pages of blobs already read. Under a
-/// cgroup memory limit smaller than the extract, the pages a process still
-/// maps are reclaimed late, while the page cache they turn back into goes
-/// first (Europe in 8 GiB: killed with 4.8 GB anonymous and 3.3 GB of the
-/// input mapped).
-fn release_blobs(map: &Mmap, window: &[BlobLocation]) {
-    #[cfg(unix)]
-    if let (Some(first), Some(last)) = (window.first(), window.last()) {
+/// How far ahead of the windows being decoded [`for_windows`] reads the
+/// input.
+const PREFETCH: u64 = 64 << 20;
+
+/// Reads stretches of the input on a thread of its own, into a buffer it
+/// throws away, so that the pages are in the page cache by the time the
+/// workers map them.
+///
+/// A cold file read a page fault at a time, as the workers come to it,
+/// waits on the disk once per readaround (128 KiB); `madvise(WILLNEED)`
+/// reads in requests of the same size. A plain read of several MiB goes
+/// to the disk in requests of up to the device's limit, which on a disk
+/// that caps the operations a second rather than the bytes is the
+/// difference between reading at its bandwidth and a fraction of it
+/// (Germany on a disk capped at 1000 operations a second: 433 against
+/// 147 MB/s).
+struct ReadAhead {
+    ask: Option<crossbeam_channel::Sender<(u64, u64)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// The most [`ReadAhead`] reads in one request.
+const READ_AHEAD_CHUNK: u64 = 8 << 20;
+
+impl ReadAhead {
+    fn new(file: &File) -> Self {
+        let Ok(file) = file.try_clone() else {
+            return Self {
+                ask: None,
+                thread: None,
+            };
+        };
+        let (ask, asked) = crossbeam_channel::bounded::<(u64, u64)>(64);
+        let thread = std::thread::Builder::new()
+            .name("split-read-ahead".into())
+            .spawn(move || {
+                let mut buffer = vec![0u8; READ_AHEAD_CHUNK as usize];
+                for (mut start, end) in asked {
+                    while start < end {
+                        let len = (end - start).min(READ_AHEAD_CHUNK) as usize;
+                        match read_at(&file, &mut buffer[..len], start) {
+                            Ok(read) if read > 0 => start += read as u64,
+                            _ => break,
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            ask: thread.as_ref().map(|_| ask),
+            thread,
+        }
+    }
+
+    /// Asks for `start..end` to be read; false when the reader is behind
+    /// with what it was asked for already, for the caller to ask again
+    /// later.
+    fn ask(&self, start: u64, end: u64) -> bool {
+        match &self.ask {
+            Some(ask) => !matches!(
+                ask.try_send((start, end)),
+                Err(crossbeam_channel::TrySendError::Full(_))
+            ),
+            None => true,
+        }
+    }
+}
+
+impl Drop for ReadAhead {
+    fn drop(&mut self) {
+        self.ask = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(file, buffer, at)
+}
+
+#[cfg(windows)]
+fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(file, buffer, at)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<usize> {
+    Ok(0)
+}
+
+/// The mapped input, read a window at a time.
+struct Input<'m> {
+    map: &'m Mmap,
+    ahead: &'m ReadAhead,
+}
+
+impl Input<'_> {
+    fn span(window: &[BlobLocation]) -> Option<(usize, usize)> {
+        let (first, last) = (window.first()?, window.last()?);
         let start = first.payload_offset as usize;
         let end = last.payload_offset as usize + last.payload_len as usize;
-        // SAFETY: the mapping is private and never written, so a page
-        // dropped here is read back from the file if it is touched again.
-        let _ = unsafe {
-            map.unchecked_advise_range(
-                memmap2::UncheckedAdvice::DontNeed,
-                start,
-                end.saturating_sub(start),
-            )
-        };
+        Some((start, end.saturating_sub(start)))
     }
-    #[cfg(not(unix))]
-    let _ = (map, window);
+
+    /// Has a window read ahead of the threads; false if the reader is
+    /// busy.
+    fn prefetch(&self, window: &[BlobLocation]) -> bool {
+        match Self::span(window) {
+            Some((start, len)) => self.ahead.ask(start as u64, (start + len) as u64),
+            None => true,
+        }
+    }
+
+    /// Lets the kernel drop the mapped pages of blobs already read. Under a
+    /// cgroup memory limit smaller than the extract, the pages a process
+    /// still maps are reclaimed late, while the page cache they turn back
+    /// into goes first (Europe in 8 GiB: killed with 4.8 GB anonymous and
+    /// 3.3 GB of the input mapped).
+    fn release(&self, window: &[BlobLocation]) {
+        #[cfg(unix)]
+        if let Some((start, len)) = Self::span(window) {
+            // SAFETY: the mapping is private and never written, so a page
+            // dropped here is read back from the file if it is touched again.
+            let _ = unsafe {
+                self.map
+                    .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len)
+            };
+        }
+        #[cfg(not(unix))]
+        let _ = window;
+    }
 }
 
 fn inflate_window(map: &[u8], window: &[BlobLocation]) -> Result<Vec<Vec<u8>>, String> {
@@ -1019,15 +1166,29 @@ impl Section {
         Ok(())
     }
 
-    /// Appends `paths[shard]` to each shard's file and removes it; the
-    /// kernel copies them (`copy_file_range`) without a pass through user
-    /// space.
+    /// Appends `paths[shard]` to each shard's file and removes it.
+    ///
+    /// Read in long requests through a buffer rather than copied by the
+    /// kernel (`copy_file_range`): the kernel's copy reads the source a
+    /// readaround (128 KiB) at a time, and the source, written two passes
+    /// earlier, is mostly out of the page cache again by now (Germany on a
+    /// disk capped at 1000 operations a second: a join of 19 s).
     fn append_all(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        let mut buffer = vec![0u8; READ_AHEAD_CHUNK as usize];
         for (file, path) in self.files.iter_mut().zip(paths) {
             file.flush().map_err(|error| error.to_string())?;
             let mut source =
                 File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            std::io::copy(&mut source, file.get_mut()).map_err(|error| error.to_string())?;
+            loop {
+                let read = std::io::Read::read(&mut source, &mut buffer)
+                    .map_err(|error| format!("{}: {error}", path.display()))?;
+                if read == 0 {
+                    break;
+                }
+                file.get_mut()
+                    .write_all(&buffer[..read])
+                    .map_err(|error| error.to_string())?;
+            }
             std::fs::remove_file(path).map_err(|error| error.to_string())?;
         }
         Ok(())
@@ -1085,8 +1246,6 @@ pub fn split_pbf(
     if shards == 0 || shards > MAX_SHARDS {
         return Err(format!("{shards} shards: a split makes 1 to {MAX_SHARDS}"));
     }
-    let layout = &options.layout;
-    let locator = &layout.locator();
     let compression = options.compression;
     let start = Instant::now();
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
@@ -1094,15 +1253,32 @@ pub fn split_pbf(
     // SAFETY: read only, for the duration of this call.
     let map =
         unsafe { Mmap::map(&file) }.map_err(|error| format!("{}: {error}", input.display()))?;
-    // The index scan hops from blob header to blob header, which defeats
-    // the kernel's readahead on a cold file (Poland: 36 s instead of 2 s);
-    // every pass reads the whole file anyway, so ask for all of it now.
-    // memmap2 has no advice outside Unix.
-    #[cfg(unix)]
-    let _ = map.advise(memmap2::Advice::WillNeed);
-    let mut index = PbfBlobIndex::scan(input).map_err(|error| error.to_string())?;
-    let summary = index.classify(input).map_err(|error| error.to_string())?;
-    let release = |window: &[BlobLocation]| release_blobs(&map, window);
+    let stride = match &options.layout {
+        SplitLayout::Given(_) => None,
+        SplitLayout::Balanced { stride, .. } => Some((*stride).max(1)),
+    };
+    let ahead = ReadAhead::new(&file);
+    let (index, summary, histogram) = index_and_histogram(input, &map, &ahead, stride)?;
+    let balanced;
+    let layout = match (&options.layout, histogram) {
+        (SplitLayout::Given(layout), _) => layout,
+        (SplitLayout::Balanced { shards, .. }, Some(histogram)) => {
+            balanced = ShardLayout::balanced(&histogram, *shards);
+            &balanced
+        }
+        (SplitLayout::Balanced { .. }, None) => unreachable!("a balanced split samples"),
+    };
+    if layout.shards() != shards {
+        return Err(format!(
+            "the layout has {} shards, not {shards}",
+            layout.shards()
+        ));
+    }
+    let locator = &layout.locator();
+    let input = Input {
+        map: &map,
+        ahead: &ahead,
+    };
     let map = &map[..];
     // A file not declared sorted (openstreetmap.fr extracts) has every blob
     // looked at in the first pass; a sorted one only its node and relation
@@ -1120,11 +1296,22 @@ pub fn split_pbf(
     let mut report = SplitReport {
         input_bytes: index.file_len(),
         shards: vec![ShardReport::default(); shards],
+        layout: Some(layout.clone()),
         ..SplitReport::default()
+    };
+    let boxes = layout.boxes();
+    report.boxes = boxes
+        .iter()
+        .map(|b| b.map(|v| f64::from(v) * 1e-7))
+        .collect();
+    let first_pass = if stride.is_some() {
+        "index and histogram"
+    } else {
+        "index"
     };
     report
         .passes
-        .push(("index".to_string(), start.elapsed().as_secs_f64()));
+        .push((first_pass.to_string(), start.elapsed().as_secs_f64()));
     let mut clock = Instant::now();
     let mut lap = |report: &mut SplitReport, name: &str| {
         report
@@ -1159,7 +1346,7 @@ pub fn split_pbf(
     for_windows(
         &first_blobs,
         WINDOW,
-        &release,
+        &input,
         |_, window| {
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
@@ -1282,7 +1469,7 @@ pub fn split_pbf(
     for_windows(
         &way_blobs,
         WINDOW,
-        &release,
+        &input,
         |_, window| {
             let mut out: Vec<(u32, u64)> = Vec::new();
             let mut ways = 0u64;
@@ -1355,7 +1542,7 @@ pub fn split_pbf(
     for_windows(
         &way_blobs,
         WINDOW,
-        &release,
+        &input,
         |_, window| {
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
@@ -1505,7 +1692,6 @@ pub fn split_pbf(
     // Pass 5: nodes again, written to their shard and the shards needing
     // them, straight into the shard files after their headers.
     progress("nodes: write");
-    let boxes = layout.boxes();
     let mut shard_files = Section::create(
         (0..shards)
             .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
@@ -1525,7 +1711,7 @@ pub fn split_pbf(
     for_windows(
         &node_blobs,
         WINDOW,
-        &release,
+        &input,
         |_, window| {
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
@@ -1615,7 +1801,7 @@ pub fn split_pbf(
     for_windows(
         &relation_blobs,
         RELATION_WINDOW,
-        &release,
+        &input,
         |_, window| {
             let mut cursor = node_map.cursor();
             let mut out: Vec<(u64, Vec<i64>)> = Vec::new();
@@ -1705,7 +1891,7 @@ pub fn split_pbf(
     for_windows(
         &relation_blobs,
         RELATION_WINDOW,
-        &release,
+        &input,
         |number, window| {
             let mut next = window_firsts_ref[number];
             let bytes = inflate_window(map, window)?;
@@ -1805,13 +1991,6 @@ pub fn split_pbf(
         report.shards[shard].bytes = bytes;
         report.output_bytes += bytes;
         report.paths.push(path);
-        let b = boxes[shard];
-        report.boxes.push([
-            f64::from(b[0]) * 1e-7,
-            f64::from(b[1]) * 1e-7,
-            f64::from(b[2]) * 1e-7,
-            f64::from(b[3]) * 1e-7,
-        ]);
     }
     lap(&mut report, "join");
     Ok(report)
@@ -1849,8 +2028,9 @@ fn shard_header(input: &crate::blob_index::PbfFileHeader, area: Option<[i32; 4]>
 }
 
 /// Experiment: a node histogram on 0.05 degree cells from every `stride`th
-/// node blob, for [`ShardLayout::balanced`]. Returns the cells and the share
-/// of node blobs read.
+/// node blob, for [`ShardLayout::balanced`]. [`split_pbf`] with
+/// [`SplitLayout::Balanced`] takes the same histogram while it indexes the
+/// file, without a pass of its own.
 pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)>, String> {
     let mut index = PbfBlobIndex::scan(input).map_err(|error| error.to_string())?;
     let summary = index.classify(input).map_err(|error| error.to_string())?;
@@ -1865,45 +2045,228 @@ pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)
         .step_by(stride.max(1))
         .copied()
         .collect();
-    let counts: Vec<HashMap<(i32, i32), u64>> = blobs
+    let counts: Vec<Cells> = blobs
         .par_iter()
-        .map(|location| -> Result<HashMap<(i32, i32), u64>, String> {
-            let mut cells = HashMap::default();
-            let bytes = read_block(map, location)?;
-            let block = Block::decode(&bytes)?;
-            let mut pairs = Vec::new();
-            for group in block.groups() {
-                for_each_node(
-                    &block,
-                    Group::View(group),
-                    false,
-                    &mut pairs,
-                    |node, _, _| {
-                        let cell = (
-                            (i64::from(node.decimicro_lat).div_euclid(CELL)) as i32,
-                            (i64::from(node.decimicro_lon).div_euclid(CELL)) as i32,
-                        );
-                        *cells.entry(cell).or_insert(0) += 1;
-                        Ok(())
-                    },
-                )?;
-            }
-            Ok(cells)
-        })
+        .map(|location| blob_cells(map, location))
         .collect::<Result<_, _>>()?;
-    let mut total: HashMap<(i32, i32), u64> = HashMap::default();
+    Ok(histogram_of(counts))
+}
+
+/// One blob's node count per histogram cell.
+type Cells = HashMap<(i32, i32), u64>;
+
+fn blob_cells(map: &[u8], location: &BlobLocation) -> Result<Cells, String> {
+    let mut cells = HashMap::default();
+    let bytes = read_block(map, location)?;
+    let block = Block::decode(&bytes)?;
+    let mut pairs = Vec::new();
+    for group in block.groups() {
+        for_each_node(
+            &block,
+            Group::View(group),
+            false,
+            &mut pairs,
+            |node, _, _| {
+                let cell = (
+                    (i64::from(node.decimicro_lat).div_euclid(CELL)) as i32,
+                    (i64::from(node.decimicro_lon).div_euclid(CELL)) as i32,
+                );
+                *cells.entry(cell).or_insert(0) += 1;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(cells)
+}
+
+/// The blobs' cells added up in blob order, as cell centres and counts.
+fn histogram_of(counts: impl IntoIterator<Item = Cells>) -> Vec<(i32, i32, u64)> {
+    let mut total: Cells = HashMap::default();
     for cells in counts {
         for (cell, count) in cells {
             *total.entry(cell).or_insert(0) += count;
         }
     }
-    Ok(total
+    total
         .into_iter()
         .map(|((lat, lon), count)| {
             let centre = |c: i32| (i64::from(c) * CELL + CELL / 2) as i32;
             (centre(lat), centre(lon), count)
         })
-        .collect())
+        .collect()
+}
+
+/// Reads the mapped input front to back for the index scan, having the
+/// pages read a stretch ahead ([`ReadAhead`]) and unmapping them behind.
+///
+/// The scan hops from blob header to blob header, which defeats the
+/// kernel's own readahead on a cold file (Poland: 36 s instead of 2 s).
+/// Asking for the whole file at once instead reads all of it before the
+/// scan starts, and in a file larger than memory the first pages are gone
+/// again by the time the scan gets to them.
+struct Sweep<'m> {
+    map: &'m Mmap,
+    ahead: &'m ReadAhead,
+    position: u64,
+    advised: usize,
+    released: usize,
+}
+
+/// How far ahead of the scan [`Sweep`] asks for pages, and in what steps.
+const SWEEP_AHEAD: usize = 256 << 20;
+const SWEEP_STEP: usize = 32 << 20;
+
+impl<'m> Sweep<'m> {
+    fn new(map: &'m Mmap, ahead: &'m ReadAhead) -> Self {
+        let mut sweep = Self {
+            map,
+            ahead,
+            position: 0,
+            advised: 0,
+            released: 0,
+        };
+        sweep.moved();
+        sweep
+    }
+
+    fn moved(&mut self) {
+        let len = self.map.len();
+        let at = usize::try_from(self.position).unwrap_or(usize::MAX);
+        if at >= len {
+            // The scan measures the file first.
+            return;
+        }
+        if at < self.released {
+            // Back to an earlier place: follow on from there.
+            (self.released, self.advised) = (at, at);
+        }
+        while self.advised < len && at + SWEEP_AHEAD > self.advised {
+            let end = (self.advised + SWEEP_STEP).min(len);
+            if !self.ahead.ask(self.advised as u64, end as u64) {
+                break;
+            }
+            self.advised = end;
+        }
+        #[cfg(unix)]
+        {
+            if at > self.released + 2 * SWEEP_STEP {
+                let end = at - SWEEP_STEP;
+                // SAFETY: as in `Input::release`.
+                let _ = unsafe {
+                    self.map.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        self.released,
+                        end - self.released,
+                    )
+                };
+                self.released = end;
+            }
+        }
+    }
+}
+
+impl std::io::Read for Sweep<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = self.map.len();
+        let at = usize::try_from(self.position)
+            .unwrap_or(usize::MAX)
+            .min(len);
+        let count = buf.len().min(len - at);
+        buf[..count].copy_from_slice(&self.map[at..at + count]);
+        self.position += count as u64;
+        self.moved();
+        Ok(count)
+    }
+}
+
+impl std::io::Seek for Sweep<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let (base, offset) = match to {
+            std::io::SeekFrom::Start(at) => (at, 0),
+            std::io::SeekFrom::End(offset) => (self.map.len() as u64, offset),
+            std::io::SeekFrom::Current(offset) => (self.position, offset),
+        };
+        self.position = base.checked_add_signed(offset).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before the start")
+        })?;
+        self.moved();
+        Ok(self.position)
+    }
+}
+
+/// The index, its classification and, when asked for, the histogram.
+type Indexed = (
+    PbfBlobIndex,
+    crate::blob_index::ClassifySummary,
+    Option<Vec<(i32, i32, u64)>>,
+);
+
+/// Indexes and classifies the input in one read of it, front to back, and
+/// with `stride`, takes [`node_histogram`]'s histogram on the way: every
+/// `stride`th blob is handed to the rayon threads as the scan passes it,
+/// while its pages are fresh. The blobs [`node_histogram`] reads are the
+/// `stride`th node blobs, known only after the classification; they are
+/// among those taken (the node blobs lead a sorted file, and an unsorted
+/// one counts every blob as a node blob), and only theirs are added up.
+fn index_and_histogram(
+    input: &Path,
+    map: &Mmap,
+    ahead: &ReadAhead,
+    stride: Option<usize>,
+) -> Result<Indexed, String> {
+    let threads = rayon::current_num_threads();
+    let mapped: &[u8] = &map[..];
+    let taken: Mutex<Vec<(usize, Result<Cells, String>)>> = Mutex::new(Vec::new());
+    let (send, receive) = crossbeam_channel::bounded::<BlobLocation>(4 * threads);
+    let scanned = std::thread::scope(|scope| {
+        if stride.is_some() {
+            let taken = &taken;
+            scope.spawn(move || {
+                rayon::scope(|workers| {
+                    for _ in 0..threads {
+                        let receive = receive.clone();
+                        workers.spawn(move |_| {
+                            for location in receive {
+                                let cells = blob_cells(mapped, &location);
+                                taken
+                                    .lock()
+                                    .expect("histogram cells")
+                                    .push((location.index, cells));
+                            }
+                        });
+                    }
+                });
+            });
+        } else {
+            drop(receive);
+        }
+        let mut sweep = Sweep::new(map, ahead);
+        let scanned = PbfBlobIndex::scan_reader_with(&mut sweep, |location| {
+            if stride.is_some_and(|stride| location.index % stride == 0) {
+                let _ = send.send(*location);
+            }
+        });
+        drop(send);
+        scanned
+    });
+    let mut index = scanned.map_err(|error| format!("{}: {error}", input.display()))?;
+    let summary = index.classify(input).map_err(|error| error.to_string())?;
+    let Some(stride) = stride else {
+        return Ok((index, summary, None));
+    };
+    let mut taken: HashMap<usize, Result<Cells, String>> = taken
+        .into_inner()
+        .expect("histogram cells")
+        .into_iter()
+        .collect();
+    let mut counts = Vec::new();
+    for location in index.blobs_containing(ObjectKind::Node).step_by(stride) {
+        counts.push(match taken.remove(&location.index) {
+            Some(cells) => cells?,
+            None => blob_cells(mapped, location)?,
+        });
+    }
+    Ok((index, summary, Some(histogram_of(counts))))
 }
 
 #[cfg(test)]
