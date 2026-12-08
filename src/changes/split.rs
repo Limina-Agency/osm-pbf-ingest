@@ -802,6 +802,31 @@ impl<'a> RelationIndex<'a> {
     }
 }
 
+/// The first position in `list`, sorted by `key`, whose key is `id` or
+/// more, as `partition_point` finds it, for ids that mostly come in order:
+/// it gallops on from the position found last (`at`), and searches the
+/// whole list again only when an id goes back. A way pass's ways come in
+/// id order, as the lists it looks them up in are, so most lookups take a
+/// step or two where a search took twenty-odd (Germany: 1.8 million area
+/// relation member ways, 5.6 million relation member ways).
+fn seek<T>(list: &[T], at: &mut usize, id: i64, key: impl Fn(&T) -> i64) -> usize {
+    let mut position = (*at).min(list.len());
+    if position > 0 && key(&list[position - 1]) >= id {
+        position = list.partition_point(|item| key(item) < id);
+    } else {
+        // Everything before `position` is below `id`.
+        let mut step = 1;
+        while position + step <= list.len() && key(&list[position + step - 1]) < id {
+            position += step;
+            step *= 2;
+        }
+        let end = (position + step).min(list.len());
+        position += list[position..end].partition_point(|item| key(item) < id);
+    }
+    *at = position;
+    position
+}
+
 /// Shards in a set.
 fn each(mut mask: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
@@ -1476,6 +1501,7 @@ pub fn split_pbf(
             let mut node_ids = Vec::new();
             let mut node_shards = Vec::new();
             let mut inflater = flate2::Decompress::new(true);
+            let mut area_at = 0usize;
             for location in window {
                 let bytes = split_encode::read_block(map, location, &mut inflater)?;
                 let block = Block::decode_with(&bytes, Decoding::Wire)?;
@@ -1484,7 +1510,7 @@ pub fn split_pbf(
                     // Only area relation member ways matter here; the
                     // write pass counts the ways that cross.
                     let id = way.id();
-                    let first = area_ways.partition_point(|(w, _)| *w < id);
+                    let first = seek(area_ways, &mut area_at, id, |(w, _)| *w);
                     if area_ways.get(first).is_none_or(|(w, _)| *w != id) {
                         continue;
                     }
@@ -1567,6 +1593,7 @@ pub fn split_pbf(
             let mut pairs = Vec::new();
             let mut tags = Vec::new();
             let mut refs = Vec::new();
+            let (mut area_at, mut member_at) = (0usize, 0usize);
             for block in &blocks {
                 for way in ways_of(block) {
                     let way_id = way.id();
@@ -1576,7 +1603,7 @@ pub fn split_pbf(
                         .iter()
                         .flatten()
                         .fold(0u64, |mask, shard| mask | bit(*shard));
-                    let first = area_ways.partition_point(|(w, _)| *w < way_id);
+                    let first = seek(area_ways, &mut area_at, way_id, |(w, _)| *w);
                     let completes = area_ways[first..]
                         .iter()
                         .take_while(|(w, _)| *w == way_id)
@@ -1600,7 +1627,8 @@ pub fn split_pbf(
                             out.needs.push(IdMasks::word(*id, number)?);
                         }
                     }
-                    if member_ways_ref.binary_search(&way_id).is_ok() {
+                    let member = seek(member_ways_ref, &mut member_at, way_id, |w| *w);
+                    if member_ways_ref.get(member) == Some(&way_id) {
                         let number = set_table_ref.number_cached(&mut set_cache, mask)?;
                         out.member_masks.push(IdMasks::word(way_id, number)?);
                     }
@@ -2272,6 +2300,34 @@ fn index_and_histogram(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seek_matches_partition_point() {
+        let list: Vec<i64> = vec![-5, 1, 1, 2, 9, 9, 9, 40, 41, 1_000, 1_001, 5_000];
+        let mut state = 11u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..50 {
+            let mut at = 0usize;
+            let mut id = -10i64;
+            for _ in 0..200 {
+                // Mostly forward, sometimes back, sometimes far.
+                id += match next() % 10 {
+                    0 => -((next() % 50) as i64),
+                    1 => (next() % 3_000) as i64,
+                    _ => (next() % 4) as i64,
+                };
+                let want = list.partition_point(|item| *item < id);
+                assert_eq!(seek(&list, &mut at, id, |item| *item), want, "id {id}");
+            }
+        }
+        let mut at = 0;
+        assert_eq!(seek(&[] as &[i64], &mut at, 3, |item| *item), 0);
+    }
 
     #[test]
     fn node_map_lookups_match_a_plain_search() {
