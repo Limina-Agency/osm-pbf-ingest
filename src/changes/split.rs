@@ -27,7 +27,6 @@
 //! Shard blocks are encoded straight from the input blocks
 //! ([`split_encode`](super::split_encode)), never as owned objects.
 
-use super::base::read_block;
 use super::split_encode::{self, Framer, Kind, Member, Peeked, ShardEncoder};
 use crate::RelationMemberType;
 use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
@@ -2085,7 +2084,7 @@ type Cells = HashMap<(i32, i32), u64>;
 
 fn blob_cells(map: &[u8], location: &BlobLocation) -> Result<Cells, String> {
     let mut cells = HashMap::default();
-    let bytes = read_block(map, location)?;
+    let bytes = split_encode::read_block(map, location, &mut flate2::Decompress::new(true))?;
     let block = Block::decode(&bytes)?;
     let mut pairs = Vec::new();
     for group in block.groups() {
