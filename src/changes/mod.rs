@@ -56,7 +56,7 @@
 
 mod apply;
 mod area;
-mod base;
+pub(crate) mod base;
 mod merge;
 mod osc;
 mod split;

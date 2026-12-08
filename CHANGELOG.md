@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Cutting a region or filtering by tags
+
+- New `extract::extract_pbf` writes the objects of a box or polygon
+  (`Region`), optionally only those a tag filter over `TagsRef` keeps
+  (`ExtractOptions::keep`), as a new PBF sorted by type then id, like
+  `osmium extract --strategy complete_ways` and `osmium tags-filter`. Ways
+  that reach into the region and relations with a member there (and their
+  parent relations) are kept; `References` adds the nodes of kept ways (the
+  default) and the member ways and nodes of kept multipolygons. The header's
+  box is the region's and its replication fields are the input's. Blocks
+  whose objects are all kept are copied unchanged. Progress reports
+  (`ExtractProgress`) and a cancel callback, as the passes have; a cancelled
+  or failed extract removes its output. A 20 by 20 km box of the Małopolskie
+  extract takes 4.4 s on 4 threads, against 7.5 s for osmium, which writes
+  the same objects. `examples/clip_pbf.rs` runs it.
+
 ## 0.7.0 (2026-11-24)
 
 ### Where changes reach
