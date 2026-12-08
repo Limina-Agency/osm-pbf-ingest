@@ -142,9 +142,10 @@ extract_pbf(
 ```
 
 Cutting a 20 by 20 km box around Kraków out of the Małopolskie extract
-(3.3 million nodes, 547,000 ways and 8,066 relations kept) takes 4.4 s on
-4 threads, where `osmium extract --strategy complete_ways` takes 7.5 s; the
-two files hold the same objects. `examples/clip_pbf.rs` runs it.
+(3.3 million nodes, 547,000 ways and 8,066 relations kept) takes 3.4 s on
+4 threads, where `osmium extract --strategy complete_ways` takes 5.8 s (best
+of three runs each, osmium 1.16); the two files hold the same objects, and
+with `References::Multipolygons` the same as `--strategy smart`. `examples/clip_pbf.rs` runs it.
 
 ## Public API and buffa
 

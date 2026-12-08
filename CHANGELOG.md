@@ -15,7 +15,7 @@
   whose objects are all kept are copied unchanged. Progress reports
   (`ExtractProgress`) and a cancel callback, as the passes have; a cancelled
   or failed extract removes its output. A 20 by 20 km box of the Małopolskie
-  extract takes 4.4 s on 4 threads, against 7.5 s for osmium, which writes
+  extract takes 3.4 s on 4 threads, against 5.8 s for osmium, which writes
   the same objects. `examples/clip_pbf.rs` runs it.
 
 ## 0.7.0 (2026-11-24)

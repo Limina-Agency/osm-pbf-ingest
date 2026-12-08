@@ -501,7 +501,12 @@ impl Locator {
         match self {
             Self::All => None,
             Self::Bounds(bounds) => Some(*bounds),
-            Self::Polygon(polygon) => Some(polygon.bounds),
+            // Rings may run past ±180 to cross the antimeridian.
+            Self::Polygon(polygon) => Some(PbfHeaderBounds {
+                west: polygon.bounds.west.max(-180.0),
+                east: polygon.bounds.east.min(180.0),
+                ..polygon.bounds
+            }),
         }
     }
 }
