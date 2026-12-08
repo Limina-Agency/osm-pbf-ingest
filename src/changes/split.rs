@@ -914,7 +914,7 @@ fn for_windows<T: Send>(
     work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
     mut sink: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     let windows: Vec<&[BlobLocation]> = blobs.chunks(size).collect();
     if windows.is_empty() {
         return Ok(());
@@ -927,19 +927,37 @@ fn for_windows<T: Send>(
     }
     let (results, result) = crossbeam_channel::unbounded::<(usize, Result<T, String>)>();
     let next = AtomicUsize::new(0);
-    // The first window not yet asked for.
+    // The first window not yet asked for, and each window's number with
+    // the reader.
     let asked = Mutex::new(0usize);
+    let numbers: Vec<AtomicU64> = windows.iter().map(|_| AtomicU64::new(0)).collect();
+    // Has `number` and the windows before it read, and the next 64 MiB
+    // asked for, then waits for `number`: a worker that went ahead of the
+    // reader would read its window a page fault at a time, the requests
+    // a capped disk counts, while those after it wait behind them.
     let ask_ahead = |number: usize| {
         let Ok(mut asked) = asked.lock() else {
             return;
         };
+        while *asked <= number {
+            let Some(read) = input.prefetch(windows[*asked], true) else {
+                return;
+            };
+            numbers[*asked].store(read, Ordering::Relaxed);
+            *asked += 1;
+        }
         let from = windows[number][0].payload_offset;
         while *asked < windows.len()
             && windows[*asked][0].payload_offset.saturating_sub(from) < PREFETCH
-            && input.prefetch(windows[*asked])
         {
+            let Some(read) = input.prefetch(windows[*asked], false) else {
+                break;
+            };
+            numbers[*asked].store(read, Ordering::Relaxed);
             *asked += 1;
         }
+        drop(asked);
+        input.ahead.wait(numbers[number].load(Ordering::Relaxed));
     };
     let (windows, work, next, ask_ahead) = (&windows, &work, &next, &ask_ahead);
     std::thread::scope(|scope| {
@@ -1050,6 +1068,11 @@ const PREFETCH: u64 = 64 << 20;
 struct ReadAhead {
     ask: Option<crossbeam_channel::Sender<(u64, u64)>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    /// Stretches asked for so far, numbered from 0 in the order asked; the
+    /// lock keeps the numbers in the order the reader gets them.
+    asked: Mutex<u64>,
+    /// Stretches read, in order, and a wake for those waiting on one.
+    read: std::sync::Arc<(Mutex<u64>, std::sync::Condvar)>,
 }
 
 /// The most [`ReadAhead`] reads in one request.
@@ -1057,14 +1080,18 @@ const READ_AHEAD_CHUNK: u64 = 8 << 20;
 
 impl ReadAhead {
     fn new(file: &File) -> Self {
+        let read = std::sync::Arc::new((Mutex::new(0u64), std::sync::Condvar::new()));
+        let mut ahead = Self {
+            ask: None,
+            thread: None,
+            asked: Mutex::new(0),
+            read: read.clone(),
+        };
         let Ok(file) = file.try_clone() else {
-            return Self {
-                ask: None,
-                thread: None,
-            };
+            return ahead;
         };
         let (ask, asked) = crossbeam_channel::bounded::<(u64, u64)>(64);
-        let thread = std::thread::Builder::new()
+        ahead.thread = std::thread::Builder::new()
             .name("split-read-ahead".into())
             .spawn(move || {
                 let mut buffer = vec![0u8; READ_AHEAD_CHUNK as usize];
@@ -1076,25 +1103,57 @@ impl ReadAhead {
                             _ => break,
                         }
                     }
+                    let (count, wake) = &*read;
+                    if let Ok(mut count) = count.lock() {
+                        *count += 1;
+                    }
+                    wake.notify_all();
                 }
             })
             .ok();
-        Self {
-            ask: thread.as_ref().map(|_| ask),
-            thread,
+        if ahead.thread.is_some() {
+            ahead.ask = Some(ask);
         }
+        ahead
     }
 
-    /// Asks for `start..end` to be read; false when the reader is behind
-    /// with what it was asked for already, for the caller to ask again
-    /// later.
-    fn ask(&self, start: u64, end: u64) -> bool {
-        match &self.ask {
-            Some(ask) => !matches!(
+    /// Asks for `start..end` to be read, and returns its number for
+    /// [`wait`](Self::wait); `None` when the reader is behind with what it
+    /// was asked for already and `block` is false.
+    fn ask(&self, start: u64, end: u64, block: bool) -> Option<u64> {
+        let Some(ask) = &self.ask else {
+            return Some(0);
+        };
+        let mut asked = self.asked.lock().ok()?;
+        let sent = if block {
+            ask.send((start, end)).is_ok()
+        } else {
+            !matches!(
                 ask.try_send((start, end)),
                 Err(crossbeam_channel::TrySendError::Full(_))
-            ),
-            None => true,
+            )
+        };
+        if !sent {
+            return None;
+        }
+        *asked += 1;
+        Some(*asked - 1)
+    }
+
+    /// Waits until stretch `number` has been read.
+    fn wait(&self, number: u64) {
+        if self.thread.is_none() {
+            return;
+        }
+        let (count, wake) = &*self.read;
+        let Ok(mut count) = count.lock() else {
+            return;
+        };
+        while *count <= number {
+            match wake.wait(count) {
+                Ok(next) => count = next,
+                Err(_) => return,
+            }
         }
     }
 }
@@ -1137,13 +1196,11 @@ impl Input<'_> {
         Some((start, end.saturating_sub(start)))
     }
 
-    /// Has a window read ahead of the threads; false if the reader is
-    /// busy.
-    fn prefetch(&self, window: &[BlobLocation]) -> bool {
-        match Self::span(window) {
-            Some((start, len)) => self.ahead.ask(start as u64, (start + len) as u64),
-            None => true,
-        }
+    /// Has a window read ahead of the threads, and returns its number with
+    /// the reader; `None` if the reader is busy and `block` is false.
+    fn prefetch(&self, window: &[BlobLocation], block: bool) -> Option<u64> {
+        let (start, len) = Self::span(window).unwrap_or((0, 0));
+        self.ahead.ask(start as u64, (start + len) as u64, block)
     }
 
     /// Lets the kernel drop the mapped pages of blobs already read. Under a
@@ -2258,7 +2315,11 @@ impl<'m> Sweep<'m> {
         }
         while self.advised < len && at + SWEEP_AHEAD > self.advised {
             let end = (self.advised + SWEEP_STEP).min(len);
-            if !self.ahead.ask(self.advised as u64, end as u64) {
+            if self
+                .ahead
+                .ask(self.advised as u64, end as u64, false)
+                .is_none()
+            {
                 break;
             }
             self.advised = end;
