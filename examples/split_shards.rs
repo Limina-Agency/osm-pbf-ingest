@@ -10,7 +10,7 @@
 //! prints a JSON report with each pass's time and the process's peak memory.
 
 use osm_pbf_ingest::changes::{
-    ShardLayout, SplitCompression, SplitOptions, node_histogram, split_pbf,
+    ShardLayout, SplitCompression, SplitLayout, SplitOptions, split_pbf,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -48,10 +48,10 @@ fn main() -> Result<(), String> {
                         .map(|v| (v.parse::<f64>().expect("number") * 1e7).round() as i32)
                         .collect()
                 };
-                layout = Some(ShardLayout::Grid {
+                layout = Some(SplitLayout::Given(ShardLayout::Grid {
                     xs: cuts(xs),
                     ys: cuts(ys),
-                });
+                }));
             }
             "--balanced" => balanced = Some(rest.next().ok_or("--balanced n")?.parse().unwrap()),
             "--stride" => stride = rest.next().ok_or("--stride n")?.parse().unwrap(),
@@ -72,12 +72,9 @@ fn main() -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     }
     let start = Instant::now();
-    let mut histogram_seconds = None;
     if let Some(shards) = balanced {
-        let t = Instant::now();
-        let histogram = node_histogram(&input, stride)?;
-        histogram_seconds = Some(t.elapsed().as_secs_f64());
-        layout = Some(ShardLayout::balanced(&histogram, shards));
+        // The histogram is taken while the file is indexed.
+        layout = Some(SplitLayout::Balanced { shards, stride });
     }
     let layout = layout.ok_or("give --grid or --balanced")?;
     let options = SplitOptions {
@@ -102,8 +99,7 @@ fn main() -> Result<(), String> {
 
     let out = serde_json::json!({
         "seconds": start.elapsed().as_secs_f64(),
-        "boxes": options.layout.boxes().iter().map(|b| b.map(|v| f64::from(v) * 1e-7)).collect::<Vec<_>>(),
-        "histogram_seconds": histogram_seconds,
+        "boxes": report.boxes,
         "peak_rss_mib": hwm_kib().map(|k| k / 1024),
         "compression": format!("{:?}", options.compression),
         "report": report,

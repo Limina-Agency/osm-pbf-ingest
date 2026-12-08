@@ -69,8 +69,8 @@ pub use area::{
 pub use base::BaseIndex;
 pub use merge::{MergeOptions, MergeReport, merge_files, merge_files_with_progress};
 pub use split::{
-    KdNode, MAX_SHARDS, ShardLayout, ShardReport, SplitCompression, SplitOptions, SplitReport,
-    node_histogram, split_pbf,
+    KdNode, MAX_SHARDS, ShardLayout, ShardReport, SplitCompression, SplitLayout, SplitOptions,
+    SplitReport, node_histogram, split_pbf,
 };
 
 use crate::RelationMemberType;

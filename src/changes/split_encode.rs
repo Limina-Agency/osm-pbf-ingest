@@ -472,6 +472,12 @@ pub(super) fn read_block(
         Some(BlobDataView::Raw(raw)) => Ok(raw.to_vec()),
         Some(BlobDataView::ZlibData(data)) => {
             let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+            if expected > 0
+                && expected <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize
+                && let Some(out) = inflate_declared(data, expected)
+            {
+                return Ok(out);
+            }
             let mut out = Vec::with_capacity(
                 expected.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1,
             );
@@ -503,6 +509,23 @@ pub(super) fn read_block(
     }
 }
 
+thread_local! {
+    static DEFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+        std::cell::RefCell::new(libdeflater::Decompressor::new());
+}
+
+/// Inflates a zlib stream whose inflated size the blob declares, in one
+/// call. `None` when the stream doesn't inflate to exactly that size (a
+/// wrong `raw_size`, or a corrupt stream), for the streaming inflater to
+/// handle or report.
+fn inflate_declared(data: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; expected];
+    let wrote = DEFLATE
+        .with(|deflate| deflate.borrow_mut().zlib_decompress(data, &mut out))
+        .ok()?;
+    (wrote == expected).then_some(out)
+}
+
 /// A blob's block, or word that it holds only ways.
 pub(super) enum Peeked {
     OnlyWays,
@@ -532,16 +555,21 @@ pub(super) fn read_block_unless_only_ways(
         Vec::with_capacity(declared.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1);
     inflater.reset(true);
     let mut ended = false;
-    // Inflates until `out` holds `need` bytes or the stream ends.
+    // Inflates until `out` holds `need` bytes or the stream ends, into a
+    // slice no longer than that (or a few KiB): inflating into all of the
+    // spare capacity inflated the whole block at the first look.
     let mut fill = |out: &mut Vec<u8>, need: usize, ended: &mut bool| -> Result<(), String> {
         while out.len() < need && !*ended {
-            if out.len() == out.capacity() {
-                out.reserve(out.capacity().max(1 << 16));
-            }
+            let start = out.len();
+            out.resize(start + (need - start).max(4096), 0);
             let (read, wrote) = (inflater.total_in(), inflater.total_out());
-            let status = inflater
-                .decompress_vec(&data[read as usize..], out, flate2::FlushDecompress::None)
-                .map_err(|error| format!("blob {}: {error}", location.index))?;
+            let status = inflater.decompress(
+                &data[read as usize..],
+                &mut out[start..],
+                flate2::FlushDecompress::None,
+            );
+            out.truncate(start + (inflater.total_out() - wrote) as usize);
+            let status = status.map_err(|error| format!("blob {}: {error}", location.index))?;
             if status == flate2::Status::StreamEnd {
                 *ended = true;
             } else if inflater.total_in() == read && inflater.total_out() == wrote {
@@ -580,7 +608,15 @@ pub(super) fn read_block_unless_only_ways(
     if only_ways {
         return Ok(Peeked::OnlyWays);
     }
-    // The rest of the block.
+    // The rest of the block: inflated again from the start in one call,
+    // which takes less than streaming on from the few KiB looked at.
+    if !ended
+        && declared > 0
+        && declared <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize
+        && let Some(block) = inflate_declared(data, declared)
+    {
+        return Ok(Peeked::Block(block));
+    }
     while !ended {
         let need = out.capacity() + 1;
         fill(&mut out, need, &mut ended)?;

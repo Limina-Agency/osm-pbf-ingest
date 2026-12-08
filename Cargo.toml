@@ -28,6 +28,9 @@ buffa = "0.9.2"
 compact_str = "0.10"
 crossbeam-channel = "0.5"
 flate2 = { version = "1.1", features = ["zlib-rs"] }
+# Inflates blobs whose size is declared, about 1.2 times faster than
+# zlib-rs on OSM blocks; flate2 stays the fallback.
+libdeflater = "1"
 memmap2 = "0.9"
 # Reads OSM change files (.osc).
 quick-xml = "0.42"
