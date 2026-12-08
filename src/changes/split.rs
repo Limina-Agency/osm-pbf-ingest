@@ -431,6 +431,59 @@ const BUCKET_BITS: u32 = 12;
 /// An entry's shard when no run covers the bucket's first id.
 const NO_SHARD: u32 = 0xFF;
 
+/// A list grown a chunk at a time and made one list at the end, so that
+/// growing it never holds the old copy beside one twice its size, as a
+/// doubling `Vec` does when it moves (Europe: the node map's last move held
+/// 1 GiB more for a moment, the area relation member ways' 512 MiB).
+struct Chunked<T> {
+    chunks: Vec<Vec<T>>,
+    len: usize,
+}
+
+/// The bytes of one [`Chunked`] chunk.
+const CHUNK_BYTES: usize = 16 << 20;
+
+impl<T: Copy> Chunked<T> {
+    fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            len: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        match self.chunks.last_mut() {
+            Some(chunk) if chunk.len() < chunk.capacity() => chunk.push(value),
+            _ => {
+                let mut chunk = Vec::with_capacity((CHUNK_BYTES / size_of::<T>().max(1)).max(1));
+                chunk.push(value);
+                self.chunks.push(chunk);
+            }
+        }
+        self.len += 1;
+    }
+
+    fn extend(&mut self, values: impl IntoIterator<Item = T>) {
+        for value in values {
+            self.push(value);
+        }
+    }
+
+    /// One list, made a chunk at a time, each let go once copied.
+    fn into_vec(self) -> Vec<T> {
+        let mut all = Vec::with_capacity(self.len);
+        for chunk in self.chunks {
+            all.extend_from_slice(&chunk);
+        }
+        all
+    }
+}
+
 /// Builds a [`NodeMap`] from runs in id order, one at a time, so that the
 /// runs are never held as a list beside the map (Europe: 335 million runs,
 /// 3.3 GB as starts and shards, before the map's own 1.3 GB).
@@ -441,7 +494,7 @@ const NO_SHARD: u32 = 0xFF;
 /// the map falls back to the plain search.
 struct NodeMapBuilder {
     heads: Vec<u32>,
-    entries: Vec<u32>,
+    entries: Chunked<u32>,
     cover: u32,
     last: Option<i64>,
     last_shard: Option<u16>,
@@ -453,7 +506,7 @@ impl NodeMapBuilder {
     fn new() -> Self {
         Self {
             heads: Vec::new(),
-            entries: Vec::new(),
+            entries: Chunked::new(),
             cover: NO_SHARD,
             last: None,
             last_shard: None,
@@ -493,7 +546,7 @@ impl NodeMapBuilder {
         let mut starts = Vec::new();
         let mut shards = Vec::new();
         let heads = std::mem::take(&mut self.heads);
-        let entries = std::mem::take(&mut self.entries);
+        let entries = std::mem::replace(&mut self.entries, Chunked::new()).into_vec();
         for (bucket, low) in heads.iter().enumerate() {
             let high = heads.get(bucket + 1).map_or(entries.len(), |h| *h as usize);
             let base = (bucket as i64) << BUCKET_BITS;
@@ -521,7 +574,7 @@ impl NodeMapBuilder {
         self.heads.push(self.entries.len() as u32);
         NodeMap {
             heads: self.heads,
-            entries: self.entries,
+            entries: self.entries.into_vec(),
             tail: self.last_shard,
             runs: self.runs,
             plain: None,
@@ -1359,11 +1412,11 @@ pub fn split_pbf(
         area_nodes: Vec<(i64, u32)>,
         member_ways: Vec<i64>,
     }
-    let mut relation_ids: Vec<i64> = Vec::new();
-    let mut relation_area: Vec<bool> = Vec::new();
-    let mut area_ways: Vec<(i64, u32)> = Vec::new();
-    let mut area_nodes: Vec<(i64, u32)> = Vec::new();
-    let mut member_ways: Vec<i64> = Vec::new();
+    let mut relation_ids: Chunked<i64> = Chunked::new();
+    let mut relation_area: Chunked<bool> = Chunked::new();
+    let mut area_ways: Chunked<(i64, u32)> = Chunked::new();
+    let mut area_nodes: Chunked<(i64, u32)> = Chunked::new();
+    let mut member_ways: Chunked<i64> = Chunked::new();
     let mut node_map = NodeMapBuilder::new();
     let mut run_shard: Option<u16> = None;
     let mut lists: [Vec<BlobLocation>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -1473,14 +1526,19 @@ pub fn split_pbf(
     if classified {
         way_blobs = index.blobs_containing(ObjectKind::Way).copied().collect();
     }
+    let node_map = node_map.finish();
+    let mut area_ways = area_ways.into_vec();
     area_ways.sort_unstable();
+    let mut area_nodes = area_nodes.into_vec();
     area_nodes.sort_unstable();
+    let mut member_ways = member_ways.into_vec();
     member_ways.sort_unstable();
     member_ways.dedup();
+    let relation_ids = relation_ids.into_vec();
+    let relation_area = relation_area.into_vec();
     let relation_index = RelationIndex::new(&relation_ids);
     report.relations = relation_ids.len() as u64;
     report.area_relations = relation_area.iter().filter(|a| **a).count() as u64;
-    let node_map = node_map.finish();
     report.node_runs = node_map.runs;
     lap(&mut report, "nodes and relations: map");
 
