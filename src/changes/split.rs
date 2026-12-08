@@ -1541,6 +1541,35 @@ pub fn split_pbf(
         .count() as u64;
     lap(&mut report, "ways: shards");
 
+    // The relation member ways, each a word with the set of shards its
+    // area relations span (empty for a way in none): one list for the ways
+    // write to look a way up in, where it searched two, and the area
+    // relation member ways (Europe: 630 MiB) let go before it.
+    let set_table = SetTable::new();
+    let area_way_count = area_ways_owned.len();
+    let member_way_count = member_ways.len();
+    {
+        let mut cache: HashMap<u64, u16> = HashMap::default();
+        let mut next = 0usize;
+        for slot in member_ways.iter_mut() {
+            let id = *slot;
+            while area_ways_owned.get(next).is_some_and(|(w, _)| *w < id) {
+                next += 1;
+            }
+            let mut completes = 0u64;
+            while let Some((_, relation)) = area_ways_owned.get(next).filter(|(w, _)| *w == id) {
+                completes |= relation_masks[*relation as usize];
+                next += 1;
+            }
+            let number = set_table.number_cached(&mut cache, completes)?;
+            // The word's bits, in the list's own room.
+            *slot = IdMasks::word(id, number)? as i64;
+        }
+    }
+    drop(area_ways_owned);
+    let member_words: Vec<u64> = member_ways.into_iter().map(|word| word as u64).collect();
+    let completions = set_table.masks();
+
     // Pass 4: ways again, written. Records the nodes each shard needs from
     // other shards and the shards of every relation member way.
     progress("ways: write");
@@ -1551,10 +1580,9 @@ pub fn split_pbf(
     )?;
     let mut need_chunks: Vec<Vec<u64>> = Vec::new();
     let mut member_mask_chunks: Vec<Vec<u64>> = Vec::new();
-    let set_table = SetTable::new();
     let set_table_ref = &set_table;
-    let relation_masks_ref = &relation_masks;
-    let member_ways_ref = &member_ways;
+    let member_words_ref = &member_words;
+    let completions_ref = &completions;
     struct WaysWindow {
         frames: ShardFrames,
         needs: Vec<u64>,
@@ -1592,7 +1620,7 @@ pub fn split_pbf(
             let mut pairs = Vec::new();
             let mut tags = Vec::new();
             let mut refs = Vec::new();
-            let (mut area_at, mut member_at) = (0usize, 0usize);
+            let mut member_at = 0usize;
             for block in &blocks {
                 for way in ways_of(block) {
                     let way_id = way.id();
@@ -1602,11 +1630,14 @@ pub fn split_pbf(
                         .iter()
                         .flatten()
                         .fold(0u64, |mask, shard| mask | bit(*shard));
-                    let first = seek(area_ways, &mut area_at, way_id, |(w, _)| *w);
-                    let completes = area_ways[first..]
-                        .iter()
-                        .take_while(|(w, _)| *w == way_id)
-                        .fold(0u64, |mask, (_, r)| mask | relation_masks_ref[*r as usize]);
+                    let member = seek(member_words_ref, &mut member_at, way_id, |w| {
+                        IdMasks::id(*w)
+                    });
+                    let member = member_words_ref
+                        .get(member)
+                        .filter(|word| IdMasks::id(**word) == way_id);
+                    let completes =
+                        member.map_or(0, |word| completions_ref[(word & 0xFFFF) as usize]);
                     if touched.count_ones() > 1 {
                         out.crossing += 1;
                     }
@@ -1626,8 +1657,7 @@ pub fn split_pbf(
                             out.needs.push(IdMasks::word(*id, number)?);
                         }
                     }
-                    let member = seek(member_ways_ref, &mut member_at, way_id, |w| *w);
-                    if member_ways_ref.get(member) == Some(&way_id) {
+                    if member.is_some() {
                         let number = set_table_ref.number_cached(&mut set_cache, mask)?;
                         out.member_masks.push(IdMasks::word(way_id, number)?);
                     }
@@ -1669,12 +1699,8 @@ pub fn split_pbf(
         .into_iter()
         .map(|(path, _)| path)
         .collect();
-    // The member ways, and which ways complete an area relation, are not
-    // looked at again.
-    let area_way_count = area_ways_owned.len();
-    let member_way_count = member_ways.len();
-    drop(area_ways_owned);
-    drop(member_ways);
+    // The relation member ways are not looked at again.
+    drop(member_words);
     // Area relation member nodes go to every shard of the relation.
     let mut area_node_needs = Vec::new();
     for (node, relation) in &area_nodes {
