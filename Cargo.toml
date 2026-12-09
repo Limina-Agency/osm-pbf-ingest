@@ -35,7 +35,7 @@ memmap2 = "0.9"
 # Reads OSM change files (.osc).
 quick-xml = "0.42"
 rayon = "1.10"
-roaring = "0.11"
+roaring = "0.12"
 rustc-hash = "2"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"
