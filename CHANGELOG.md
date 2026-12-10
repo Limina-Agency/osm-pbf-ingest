@@ -2,11 +2,50 @@
 
 ## Unreleased
 
-### Breaking: roaring 0.12
+## 0.8.0 (2026-12-10)
+
+### Breaking
 
 - `roaring` goes from 0.11 to 0.12. `pass1::Pass1::multipolygon_way_ids` is
   a `RoaringTreemap`, so callers that name roaring's types must move to
-  roaring 0.12 too. The next release is 0.8.0.
+  roaring 0.12 too (#20).
+- `NormalizedRelationMember::role` is a `Role` instead of a `String`: an
+  interned 4-byte handle that reads as the `&str` it stands for
+  (`Role::new`, `as_str`, `Deref<Target = str>`, comparisons with `&str`,
+  serde as a string). A member is 16 bytes instead of 40, and Poland's
+  compile holds 30% less heap at the same speed (#16).
+
+### Splitting a file into shards
+
+- New `changes::split_pbf` writes one PBF per shard (`shard-NN.osm.pbf`, up
+  to `MAX_SHARDS`) for sharded compiles: each shard holds the nodes in its
+  area, the ways and relations that reach it and the nodes they need.
+  `SplitOptions` picks the layout (`SplitLayout`, including a balanced k-d
+  layout from a node histogram, `ShardLayout`, `node_histogram`), the
+  compression and a dry run; `SplitReport` gives per-shard counts, copies
+  across shards, pass timings and the memory held (#16).
+- The splitter reads the input in long requests ahead of its workers and
+  lets the kernel drop the input's pages once read. Germany into 64 shards,
+  cold, under a 3 GiB memory limit with reads capped at 400 MB/s: 359 s to
+  76 s, with the mapped peak down from 5.7 GB to 1.1 GB. Warm runs are
+  unchanged (#19).
+
+### Reading faster
+
+- `NodeLocationStore::get_many` (and `PackedNodeStore::get_many_decimicro`)
+  look up many node locations at once, fetching blocks ahead;
+  `PackedRelationIndex::cursor` walks the way-to-relations index in way
+  order (#16).
+- `PrepareOptions::keep_relations` keeps only the relations a caller's tag
+  test accepts (#16).
+- `PbfBlobIndex::scan_reader_with` hands each data blob over as soon as its
+  frame is read (#16).
+- Mapped node stores are marked as read at random on Unix. On Poland under a
+  memory limit that left about 60% of the store cacheable, disk reads fell
+  from 141 GB to 16 GB and the read stage from 292 s to 211 s (#16).
+- Blobs whose size is declared are inflated with libdeflate (`libdeflater`),
+  about 1.2 times faster than zlib-rs on OSM blocks; flate2 stays the
+  fallback (#19).
 
 ### Cutting a region or filtering by tags
 
@@ -22,7 +61,7 @@
   (`ExtractProgress`) and a cancel callback, as the passes have; a cancelled
   or failed extract removes its output. A 20 by 20 km box of the Małopolskie
   extract takes 3.4 s on 4 threads, against 5.8 s for osmium, which writes
-  the same objects. `examples/clip_pbf.rs` runs it.
+  the same objects. `examples/clip_pbf.rs` runs it (#18).
 
 ## 0.7.0 (2026-11-24)
 
