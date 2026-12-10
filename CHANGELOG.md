@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Breaking: roaring 0.12
+
+- `roaring` goes from 0.11 to 0.12. `pass1::Pass1::multipolygon_way_ids` is
+  a `RoaringTreemap`, so callers that name roaring's types must move to
+  roaring 0.12 too. The next release is 0.8.0.
+
 ### Cutting a region or filtering by tags
 
 - New `extract::extract_pbf` writes the objects of a box or polygon
