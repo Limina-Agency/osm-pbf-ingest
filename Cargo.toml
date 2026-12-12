@@ -42,6 +42,11 @@ serde_json = "1.0.154"
 tracing = "0.1.44"
 zerocopy = { version = "0.8", features = ["derive"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Punches the input's consumed blobs out of the file (split_pbf_consuming).
+# Already in the tree through memmap2.
+libc = "0.2"
+
 [dev-dependencies]
 # The reference decoder the tests check this crate against, and the writer of
 # synthetic PBFs in tests and examples.

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Splitting a file into shards
+
+- New `changes::split_pbf_consuming` splits as `split_pbf` does and gives
+  the input's disk back as it goes: each blob becomes a hole in the input
+  (`FALLOC_FL_PUNCH_HOLE`, Linux) once the last pass that reads it is done,
+  so the shards fill the room the input frees instead of sitting beside a
+  whole copy of it. The input is left as zeros past its header, also when
+  the split fails. The shards are byte-identical to `split_pbf`'s. Germany
+  into 64 shards: disk peak 10.7 to 5.6 GiB, same time.
+  `SplitReport::input_bytes_released` gives the bytes freed, and the
+  `split_shards` example takes `--consume-input`.
+
 ## 0.8.0 (2026-12-10)
 
 ### Breaking

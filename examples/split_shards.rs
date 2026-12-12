@@ -3,14 +3,19 @@
 //! Usage:
 //!   cargo run --release --example split_shards -- <in.osm.pbf> <out_dir>
 //!       (--grid <lng,lng,...>/<lat,lat,...> | --balanced <shards> [--stride <n>])
-//!       [--raw | --zlib <level>] [--threads <n>]
+//!       [--raw | --zlib <level>] [--threads <n>] [--consume-input]
 //!
 //! Writes `shard-NN.osm.pbf`, `relations.osm.pbf` and `shards.spec` (the
 //! `OTC_SHARDS` value for the sharded compile experiment) into `out_dir`, and
 //! prints a JSON report with each pass's time and the process's peak memory.
+//!
+//! `--consume-input` gives the input's disk back as the split goes
+//! (`split_pbf_consuming`): the shards take the room the input frees, and the
+//! input is left as zeros past its header, so only use it on a copy that is
+//! deleted afterwards.
 
 use osm_pbf_ingest::changes::{
-    ShardLayout, SplitCompression, SplitLayout, SplitOptions, split_pbf,
+    ShardLayout, SplitCompression, SplitLayout, SplitOptions, split_pbf, split_pbf_consuming,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -36,6 +41,7 @@ fn main() -> Result<(), String> {
     let mut balanced = None;
     let mut threads = None;
     let mut dry_run = false;
+    let mut consume_input = false;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -56,6 +62,7 @@ fn main() -> Result<(), String> {
             "--balanced" => balanced = Some(rest.next().ok_or("--balanced n")?.parse().unwrap()),
             "--stride" => stride = rest.next().ok_or("--stride n")?.parse().unwrap(),
             "--dry-run" => dry_run = true,
+            "--consume-input" => consume_input = true,
             "--raw" => compression = SplitCompression::Raw,
             "--zlib" => {
                 compression =
@@ -83,9 +90,12 @@ fn main() -> Result<(), String> {
         relations_file: !dry_run,
         dry_run,
     };
-    let report = split_pbf(&input, &dir, &options, |stage| {
-        eprintln!("[{:7.1}s] {stage}", start.elapsed().as_secs_f64())
-    })?;
+    let progress = |stage: &str| eprintln!("[{:7.1}s] {stage}", start.elapsed().as_secs_f64());
+    let report = if consume_input {
+        split_pbf_consuming(&input, &dir, &options, progress)?
+    } else {
+        split_pbf(&input, &dir, &options, progress)?
+    };
     let spec = report
         .paths
         .iter()
