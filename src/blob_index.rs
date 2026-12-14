@@ -636,6 +636,10 @@ fn blob_contents<R: Read + Seek>(
                 contents.has_ways = true;
                 continue;
             }
+            Group::Dense(dense) => {
+                contents.has_nodes |= dense.has_ids();
+                continue;
+            }
             Group::View(group) => group,
         };
         // Nodes arrive either as a repeated Node field or packed into a single

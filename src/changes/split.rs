@@ -1041,6 +1041,7 @@ fn ways_of<'b, 'a>(block: &'b Block<'a>) -> impl Iterator<Item = WayRef<'b, 'a>>
         let (views, plain): (&'b [WayView<'a>], &'b [PlainWay<'a>]) = match group {
             Group::View(group) => (&group.ways, &[]),
             Group::Ways(ways) => (&[], ways),
+            Group::Dense(_) => (&[], &[]),
         };
         views
             .iter()
@@ -1511,17 +1512,18 @@ pub fn split_pbf(
                 let mut members = Vec::new();
                 let mut kinds = [false; 3];
                 for group in block.each_group() {
-                    let group = match group {
-                        Group::View(group) => group,
+                    let view = match group {
+                        Group::View(view) => Some(view),
+                        Group::Dense(_) => None,
                         Group::Ways(ways) => {
                             kinds[1] |= !ways.is_empty();
                             continue;
                         }
                     };
-                    kinds[1] |= !group.ways.is_empty();
+                    kinds[1] |= view.is_some_and(|view| !view.ways.is_empty());
                     for_each_node(
                         &block,
-                        Group::View(group),
+                        group,
                         false,
                         &mut pairs,
                         |node, _, _| {
@@ -1534,7 +1536,7 @@ pub fn split_pbf(
                             Ok(())
                         },
                     )?;
-                    for relation in group.relations.iter() {
+                    for relation in view.iter().flat_map(|view| view.relations.iter()) {
                         kinds[2] = true;
                         block.tag_pairs(&relation.keys, &relation.vals, &mut pairs)?;
                         let area = is_area_relation(&TagsRef::new(&pairs, Repeat::FirstWins));
