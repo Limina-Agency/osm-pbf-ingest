@@ -109,6 +109,8 @@ mod pipeline;
 mod profile;
 mod progress;
 pub mod relation_index;
+#[doc(hidden)]
+pub mod stage_bench;
 mod tags;
 #[cfg(test)]
 mod test_pbf;

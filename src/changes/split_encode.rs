@@ -71,7 +71,7 @@ fn put_packed(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
 /// Puts `pairs` into `out` as [`Tags`](crate::Tags) would hold them: sorted
 /// by key, a repeated key keeping its first value, or its last for
 /// [`Repeat::LastWins`].
-pub(super) fn normalize_tags<'s>(
+pub(crate) fn normalize_tags<'s>(
     pairs: &[(&'s str, &'s str)],
     repeat: Repeat,
     out: &mut Vec<(&'s str, &'s str)>,
@@ -171,7 +171,7 @@ impl<'s> Strings<'s> {
 
 /// What a [`ShardEncoder`] holds: every block of one shard holds one kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Nodes,
     Ways,
     Relations,
@@ -179,7 +179,7 @@ pub(super) enum Kind {
 
 /// One relation member, its role borrowed from the input block.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Member<'s> {
+pub(crate) struct Member<'s> {
     pub member_type: RelationMemberType,
     pub id: i64,
     pub role: &'s str,
@@ -187,13 +187,13 @@ pub(super) struct Member<'s> {
 
 /// Deflates block payloads and frames them as `OSMData` blobs, reusing one
 /// zlib state from block to block.
-pub(super) struct Framer {
+pub(crate) struct Framer {
     compression: SplitCompression,
     encoder: Option<ZlibEncoder<Vec<u8>>>,
 }
 
 impl Framer {
-    pub(super) fn new(compression: SplitCompression) -> Self {
+    pub(crate) fn new(compression: SplitCompression) -> Self {
         Self {
             compression,
             encoder: None,
@@ -201,7 +201,7 @@ impl Framer {
     }
 
     /// The frame of one block: what `split::frame` made of it.
-    pub(super) fn frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let raw_size = i32::try_from(payload.len()).map_err(|_| "block too large".to_string())?;
         // Blob: the data field (1 raw, 3 zlib), then raw_size (2), in the
         // order buffa writes them.
@@ -246,7 +246,7 @@ impl Framer {
 /// Builds one shard's blocks of one kind, a block at a time, and frames
 /// each block as it fills: the frames `split::frames` made of the same
 /// objects.
-pub(super) struct ShardEncoder<'s> {
+pub(crate) struct ShardEncoder<'s> {
     kind: Kind,
     strings: Strings<'s>,
     count: usize,
@@ -268,7 +268,7 @@ pub(super) struct ShardEncoder<'s> {
 }
 
 impl<'s> ShardEncoder<'s> {
-    pub(super) fn new(kind: Kind) -> Self {
+    pub(crate) fn new(kind: Kind) -> Self {
         Self {
             kind,
             strings: Strings::new(),
@@ -290,7 +290,7 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// A node, its `tags` already normalized.
-    pub(super) fn node(
+    pub(crate) fn node(
         &mut self,
         framer: &mut Framer,
         id: i64,
@@ -329,7 +329,7 @@ impl<'s> ShardEncoder<'s> {
 
     /// A way, its `tags` already normalized and its node refs already
     /// encoded by [`encode_refs`].
-    pub(super) fn way(
+    pub(crate) fn way(
         &mut self,
         framer: &mut Framer,
         id: i64,
@@ -350,7 +350,7 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// A relation, its `tags` already normalized.
-    pub(super) fn relation(
+    pub(crate) fn relation(
         &mut self,
         framer: &mut Framer,
         id: i64,
@@ -400,7 +400,7 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// Frames the block so far, if it holds anything.
-    pub(super) fn flush(&mut self, framer: &mut Framer) -> Result<(), String> {
+    pub(crate) fn flush(&mut self, framer: &mut Framer) -> Result<(), String> {
         if self.count == 0 {
             return Ok(());
         }
@@ -441,14 +441,14 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// The frames so far, the last block flushed.
-    pub(super) fn finish(&mut self, framer: &mut Framer) -> Result<Vec<Vec<u8>>, String> {
+    pub(crate) fn finish(&mut self, framer: &mut Framer) -> Result<Vec<Vec<u8>>, String> {
         self.flush(framer)?;
         Ok(std::mem::take(&mut self.frames))
     }
 }
 
 /// A way's node refs as the packed `refs` list: deltas, zigzag-encoded.
-pub(super) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
+pub(crate) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
     out.clear();
     let mut previous = 0i64;
     for &id in node_ids {
@@ -460,7 +460,7 @@ pub(super) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
 /// One blob's `PrimitiveBlock` bytes, inflated when compressed: what
 /// `base::read_block` returns, without copying the compressed bytes first
 /// and inflating straight into a buffer of the declared size.
-pub(super) fn read_block(
+pub(crate) fn read_block(
     map: &[u8],
     location: &BlobLocation,
     inflater: &mut flate2::Decompress,
@@ -527,7 +527,7 @@ fn inflate_declared(data: &[u8], expected: usize) -> Option<Vec<u8>> {
 }
 
 /// A blob's block, or word that it holds only ways.
-pub(super) enum Peeked {
+pub(crate) enum Peeked {
     OnlyWays,
     Block(Vec<u8>),
 }
@@ -538,7 +538,7 @@ pub(super) enum Peeked {
 /// the declared end of the block and starts with a way. The format puts one
 /// type of object in a group, so the rest of it can only be ways. Any other
 /// block is inflated to the end and returned.
-pub(super) fn read_block_unless_only_ways(
+pub(crate) fn read_block_unless_only_ways(
     map: &[u8],
     location: &BlobLocation,
     inflater: &mut flate2::Decompress,

@@ -60,7 +60,7 @@ pub(crate) mod base;
 mod merge;
 mod osc;
 mod split;
-mod split_encode;
+pub(crate) mod split_encode;
 
 pub use apply::{ApplyOptions, ApplyReport, apply_changes};
 pub use area::{
