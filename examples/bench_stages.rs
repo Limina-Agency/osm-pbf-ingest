@@ -77,7 +77,10 @@ fn print_kind(name: &str, kind: &KindStages, encode: bool) {
         kind.compressed_bytes as f64 / 1e6,
         kind.inflated_bytes as f64 / 1e6
     );
-    println!("  {:<22} {:>9} {:>9} {:>9}", "stage", "cpu s", "MB/s", "ns/obj");
+    println!(
+        "  {:<22} {:>9} {:>9} {:>9}",
+        "stage", "cpu s", "MB/s", "ns/obj"
+    );
     let stages = if encode { STAGES.len() } else { 4 };
     for (stage, seconds) in STAGES.iter().zip(kind.seconds).take(stages) {
         println!(

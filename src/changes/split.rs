@@ -306,7 +306,12 @@ const FLAT_LEAF: u32 = 1 << 31;
 /// inclusive, north and east exclusive, in 1e-7 degrees, as `i64` so that
 /// the open sides can reach past every `i32`.
 type Area = [i64; 4];
-const FULL_AREA: Area = [i32::MIN as i64, i32::MAX as i64 + 1, i32::MIN as i64, i32::MAX as i64 + 1];
+const FULL_AREA: Area = [
+    i32::MIN as i64,
+    i32::MAX as i64 + 1,
+    i32::MIN as i64,
+    i32::MAX as i64 + 1,
+];
 const EMPTY_AREA: Area = [0, 0, 0, 0];
 
 fn nodes_max_shard(nodes: &[FlatSplit]) -> u16 {
@@ -1645,7 +1650,7 @@ pub fn split_pbf(
                     }
                 };
                 // Way groups stay on the wire: this pass only notes them.
-                let block = Block::decode_with(&bytes, Decoding::Wire)?;
+                let block = Block::decode_with(bytes, Decoding::Wire)?;
                 let mut pairs = Vec::new();
                 let mut members = Vec::new();
                 let mut kinds = [false; 3];
@@ -1659,21 +1664,15 @@ pub fn split_pbf(
                         }
                     };
                     kinds[1] |= view.is_some_and(|view| !view.ways.is_empty());
-                    for_each_node(
-                        &block,
-                        group,
-                        false,
-                        &mut pairs,
-                        |node, _, _| {
-                            kinds[0] = true;
-                            out.nodes += 1;
-                            let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
-                            if out.runs.last().is_none_or(|last| last.1 != shard) {
-                                out.runs.push((node.id, shard));
-                            }
-                            Ok(())
-                        },
-                    )?;
+                    for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+                        kinds[0] = true;
+                        out.nodes += 1;
+                        let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
+                        if out.runs.last().is_none_or(|last| last.1 != shard) {
+                            out.runs.push((node.id, shard));
+                        }
+                        Ok(())
+                    })?;
                     for relation in view.iter().flat_map(|view| view.relations.iter()) {
                         kinds[2] = true;
                         block.tag_pairs(&relation.keys, &relation.vals, &mut pairs)?;
@@ -2382,20 +2381,14 @@ fn blob_cells(map: &[u8], location: &BlobLocation) -> Result<Cells, String> {
     let block = Block::decode_with(bytes, Decoding::WireWithoutWays)?;
     let mut pairs = Vec::new();
     for group in block.each_group() {
-        for_each_node(
-            &block,
-            group,
-            false,
-            &mut pairs,
-            |node, _, _| {
-                let cell = (
-                    (i64::from(node.decimicro_lat).div_euclid(CELL)) as i32,
-                    (i64::from(node.decimicro_lon).div_euclid(CELL)) as i32,
-                );
-                *cells.entry(cell).or_insert(0) += 1;
-                Ok(())
-            },
-        )?;
+        for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+            let cell = (
+                (i64::from(node.decimicro_lat).div_euclid(CELL)) as i32,
+                (i64::from(node.decimicro_lon).div_euclid(CELL)) as i32,
+            );
+            *cells.entry(cell).or_insert(0) += 1;
+            Ok(())
+        })?;
     }
     Ok(cells)
 }

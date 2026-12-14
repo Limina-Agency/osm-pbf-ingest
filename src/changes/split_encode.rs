@@ -300,11 +300,21 @@ impl<'s> ShardEncoder<'s> {
         let buffers = POOL
             .with(|pool| pool.borrow_mut().pop())
             .unwrap_or_default();
-        let [ids, lats, lons, keys_vals, body, message, keys, vals, roles, payload] =
-            buffers.lists.map(|mut list| {
-                list.clear();
-                list
-            });
+        let [
+            ids,
+            lats,
+            lons,
+            keys_vals,
+            body,
+            message,
+            keys,
+            vals,
+            roles,
+            payload,
+        ] = buffers.lists.map(|mut list| {
+            list.clear();
+            list
+        });
         let mut encoded = buffers.encoded;
         encoded.clear();
         Self {
@@ -554,7 +564,11 @@ pub(crate) fn read_block_into(
                 out.resize(expected, 0);
             }
             let wrote = DEFLATE
-                .with(|deflate| deflate.borrow_mut().zlib_decompress(data, &mut out[..expected]))
+                .with(|deflate| {
+                    deflate
+                        .borrow_mut()
+                        .zlib_decompress(data, &mut out[..expected])
+                })
                 .ok();
             if wrote == Some(expected) {
                 return Ok(expected);

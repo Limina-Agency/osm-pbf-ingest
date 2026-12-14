@@ -12,6 +12,7 @@
 //! This is a measuring tool for the crate's own work, not part of its API:
 //! the stages are the crate's internal ones and change with them.
 
+use crate::RelationMemberType;
 use crate::blob_index::{BlobLocation, PbfBlobIndex};
 use crate::changes::SplitCompression;
 use crate::changes::split_encode::{
@@ -19,7 +20,6 @@ use crate::changes::split_encode::{
 };
 use crate::osm_block::{Block, Decoding, Group, for_each_node};
 use crate::tags::Repeat;
-use crate::RelationMemberType;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use serde::Serialize;
@@ -88,7 +88,8 @@ pub fn run(path: &Path, encode: bool) -> Result<StageReport, String> {
     let scan_seconds = started.elapsed().as_secs_f64();
     let file = File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
     // SAFETY: read only, for the duration of this call.
-    let map = unsafe { Mmap::map(&file) }.map_err(|error| format!("{}: {error}", path.display()))?;
+    let map =
+        unsafe { Mmap::map(&file) }.map_err(|error| format!("{}: {error}", path.display()))?;
     let report = Mutex::new(StageReport {
         file_bytes: index.file_len(),
         threads: rayon::current_num_threads(),
@@ -96,30 +97,29 @@ pub fn run(path: &Path, encode: bool) -> Result<StageReport, String> {
         ..StageReport::default()
     });
     let walked = Instant::now();
-    index
-        .data_blobs()
-        .par_iter()
-        .try_for_each_init(
-            || flate2::Decompress::new(true),
-            |inflater, location| {
-                let (kind, stages) = blob_stages(&map, location, inflater, encode)?;
-                let mut report = report.lock().map_err(|_| "stage report".to_string())?;
-                let into = report.kind(kind);
-                into.blobs += 1;
-                into.objects += stages.objects;
-                into.compressed_bytes += stages.compressed_bytes;
-                into.inflated_bytes += stages.inflated_bytes;
-                into.encoded_bytes += stages.encoded_bytes;
-                for (into, from) in into.deflated_bytes.iter_mut().zip(stages.deflated_bytes) {
-                    *into += from;
-                }
-                for (into, from) in into.seconds.iter_mut().zip(stages.seconds) {
-                    *into += from;
-                }
-                Ok::<(), String>(())
-            },
-        )?;
-    let mut report = report.into_inner().map_err(|_| "stage report".to_string())?;
+    index.data_blobs().par_iter().try_for_each_init(
+        || flate2::Decompress::new(true),
+        |inflater, location| {
+            let (kind, stages) = blob_stages(&map, location, inflater, encode)?;
+            let mut report = report.lock().map_err(|_| "stage report".to_string())?;
+            let into = report.kind(kind);
+            into.blobs += 1;
+            into.objects += stages.objects;
+            into.compressed_bytes += stages.compressed_bytes;
+            into.inflated_bytes += stages.inflated_bytes;
+            into.encoded_bytes += stages.encoded_bytes;
+            for (into, from) in into.deflated_bytes.iter_mut().zip(stages.deflated_bytes) {
+                *into += from;
+            }
+            for (into, from) in into.seconds.iter_mut().zip(stages.seconds) {
+                *into += from;
+            }
+            Ok::<(), String>(())
+        },
+    )?;
+    let mut report = report
+        .into_inner()
+        .map_err(|_| "stage report".to_string())?;
     report.wall_seconds = walked.elapsed().as_secs_f64();
     Ok(report)
 }
@@ -190,7 +190,9 @@ fn blob_stages(
             for way in ways_of(&block) {
                 out.objects += 1;
                 way.node_ids(&block, &mut node_ids)?;
-                check = check.wrapping_add(way.id()).wrapping_add(node_ids.len() as i64);
+                check = check
+                    .wrapping_add(way.id())
+                    .wrapping_add(node_ids.len() as i64);
             }
         }
         Kind::Relations => {
@@ -198,7 +200,9 @@ fn blob_stages(
                 for relation in group.relations.iter() {
                     out.objects += 1;
                     relation_members(&block, relation, false, &mut members)?;
-                    check = check.wrapping_add(relation.id).wrapping_add(members.len() as i64);
+                    check = check
+                        .wrapping_add(relation.id)
+                        .wrapping_add(members.len() as i64);
                 }
             }
         }
