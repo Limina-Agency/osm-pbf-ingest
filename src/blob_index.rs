@@ -474,6 +474,55 @@ impl PbfBlobIndex {
         Ok(self.summarize(ClassifyMethod::BinarySearch, decompressed))
     }
 
+    /// An index of blobs already found, classified as [`classify`](Self::classify)
+    /// would classify them, given each blob's actual contents (`known`):
+    /// the same binary search over a sorted file, looking `known` up where
+    /// it would decompress a blob, so the flags come out the same.
+    pub(crate) fn from_known(
+        header: PbfFileHeader,
+        data_blobs: Vec<BlobLocation>,
+        known: &[BlockContents],
+        file_len: u64,
+    ) -> (Self, ClassifySummary) {
+        let mut index = Self {
+            header,
+            contents: vec![BlockContents::default(); data_blobs.len()],
+            data_blobs,
+            file_len,
+        };
+        if !index.header.sorted_type_then_id() {
+            let summary = index.summarize(ClassifyMethod::Assumed, 0);
+            return (index, summary);
+        }
+        let mut decompressed = 0usize;
+        let first = |decompressed: &mut usize, predicate: &dyn Fn(BlockContents) -> bool| {
+            let (mut low, mut high) = (0usize, known.len());
+            while low < high {
+                let mid = low + (high - low) / 2;
+                *decompressed += 1;
+                if predicate(known[mid]) {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            low
+        };
+        let ways_start = first(&mut decompressed, &|contents| {
+            contents.has_ways || contents.has_relations
+        });
+        let relations_start = first(&mut decompressed, &|contents| contents.has_relations);
+        for (position, contents) in index.contents.iter_mut().enumerate() {
+            *contents = BlockContents {
+                has_nodes: position <= ways_start,
+                has_ways: position >= ways_start && position <= relations_start,
+                has_relations: position >= relations_start,
+            };
+        }
+        let summary = index.summarize(ClassifyMethod::BinarySearch, decompressed);
+        (index, summary)
+    }
+
     /// Decompress and inspect every blob. Correct for any file regardless of
     /// sort order, and far more expensive — mainly useful for verifying the
     /// binary search and for unsorted inputs where the narrowing is worth
@@ -624,7 +673,11 @@ fn blob_contents<R: Read + Seek>(
             detail,
         }
     })?;
+    Ok(block_contents(&block))
+}
 
+/// Which object types a decoded block's groups hold.
+pub(crate) fn block_contents(block: &Block<'_>) -> BlockContents {
     let mut contents = BlockContents {
         has_nodes: false,
         has_ways: false,
@@ -656,7 +709,7 @@ fn blob_contents<R: Read + Seek>(
             contents.has_relations = true;
         }
     }
-    Ok(contents)
+    contents
 }
 
 /// Read one blob payload by offset. Used by passes that seek to a subset of
@@ -924,7 +977,7 @@ fn read_exact_or_truncated<R: Read>(
     }
 }
 
-fn header_from_block(block: HeaderBlock) -> PbfFileHeader {
+pub(crate) fn header_from_block(block: HeaderBlock) -> PbfFileHeader {
     // HeaderBBox is in nanodegrees.
     const NANODEGREES: f64 = 1_000_000_000.0;
     let bounds = block.bbox.as_option().map(|bbox| PbfHeaderBounds {

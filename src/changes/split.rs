@@ -30,6 +30,7 @@
 use super::split_encode::{self, Framer, Kind, Member, Peeked, ShardEncoder};
 use crate::RelationMemberType;
 use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
+use crate::index_file::PreparedIndex;
 use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
 use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, for_each_node};
 use crate::pbf_writer::{BLOB_TYPE_HEADER, Header, encode_header, frame_blob};
@@ -1596,6 +1597,30 @@ pub fn split_pbf(
     input: &Path,
     dir: &Path,
     options: &SplitOptions,
+    progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    split(input, dir, options, None, progress)
+}
+
+/// [`split_pbf`] with the input's [`PreparedIndex`] at hand, so the input
+/// is not read once more to index it; nor, when the index holds the
+/// histogram of the layout's stride, to sample its nodes. The output is the
+/// same, byte for byte.
+pub fn split_pbf_with_index(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    prepared: &PreparedIndex,
+    progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    split(input, dir, options, Some(prepared), progress)
+}
+
+fn split(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    prepared: Option<&PreparedIndex>,
     mut progress: impl FnMut(&str),
 ) -> Result<SplitReport, String> {
     let shards = options.layout.shards();
@@ -1614,7 +1639,10 @@ pub fn split_pbf(
         SplitLayout::Balanced { stride, .. } => Some((*stride).max(1)),
     };
     let ahead = ReadAhead::new(&file);
-    let (index, summary, histogram) = index_and_histogram(input, &map, &ahead, stride)?;
+    let (index, summary, histogram) = match prepared {
+        None => index_and_histogram(input, &map, &ahead, stride)?,
+        Some(prepared) => from_prepared(input, &map, prepared, stride)?,
+    };
     let balanced;
     let layout = match (&options.layout, histogram) {
         (SplitLayout::Given(layout), _) => layout,
@@ -1660,10 +1688,10 @@ pub fn split_pbf(
         .iter()
         .map(|b| b.map(|v| f64::from(v) * 1e-7))
         .collect();
-    let first_pass = if stride.is_some() {
-        "index and histogram"
-    } else {
-        "index"
+    let first_pass = match (prepared, stride) {
+        (Some(_), _) => "prepared index",
+        (None, Some(_)) => "index and histogram",
+        (None, None) => "index",
     };
     report
         .passes
@@ -2479,16 +2507,21 @@ pub fn node_histogram(input: &Path, stride: usize) -> Result<Vec<(i32, i32, u64)
 }
 
 /// One blob's node count per histogram cell.
-type Cells = HashMap<(i32, i32), u64>;
+pub(crate) type Cells = HashMap<(i32, i32), u64>;
 
 fn blob_cells(map: &[u8], location: &BlobLocation) -> Result<Cells, String> {
-    let mut cells = HashMap::default();
     let mut buffer = BlockBuffer::new();
     let bytes = buffer.read(map, location, &mut flate2::Decompress::new(true))?;
     let block = Block::decode_with(bytes, Decoding::WireWithoutWays)?;
+    block_cells(&block)
+}
+
+/// A block's node count per histogram cell.
+pub(crate) fn block_cells(block: &Block<'_>) -> Result<Cells, String> {
+    let mut cells = HashMap::default();
     let mut pairs = Vec::new();
     for group in block.each_group() {
-        for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+        for_each_node(block, group, false, &mut pairs, |node, _, _| {
             let cell = (
                 (i64::from(node.decimicro_lat).div_euclid(CELL)) as i32,
                 (i64::from(node.decimicro_lon).div_euclid(CELL)) as i32,
@@ -2501,7 +2534,7 @@ fn blob_cells(map: &[u8], location: &BlobLocation) -> Result<Cells, String> {
 }
 
 /// The blobs' cells added up in blob order, as cell centres and counts.
-fn histogram_of(counts: impl IntoIterator<Item = Cells>) -> Vec<(i32, i32, u64)> {
+pub(crate) fn histogram_of(counts: impl IntoIterator<Item = Cells>) -> Vec<(i32, i32, u64)> {
     let mut total: Cells = HashMap::default();
     for cells in counts {
         for (cell, count) in cells {
@@ -2625,6 +2658,40 @@ type Indexed = (
     crate::blob_index::ClassifySummary,
     Option<Vec<(i32, i32, u64)>>,
 );
+
+/// The index, classification and, with `stride`, histogram from `prepared`;
+/// the histogram is sampled from the input only when `prepared` has none of
+/// that stride.
+fn from_prepared(
+    input: &Path,
+    map: &Mmap,
+    prepared: &PreparedIndex,
+    stride: Option<usize>,
+) -> Result<Indexed, String> {
+    let index = prepared.index().clone();
+    if index.file_len() != map.len() as u64 {
+        return Err(format!("{}: not the file indexed", input.display()));
+    }
+    let histogram = match (stride, prepared.histogram()) {
+        (None, _) => None,
+        (Some(stride), Some(histogram)) if histogram.stride == stride => {
+            Some(histogram.cells.clone())
+        }
+        (Some(stride), _) => {
+            let mapped: &[u8] = &map[..];
+            let sampled: Vec<&BlobLocation> = index
+                .blobs_containing(ObjectKind::Node)
+                .step_by(stride)
+                .collect();
+            let counts = sampled
+                .into_par_iter()
+                .map(|location| blob_cells(mapped, location))
+                .collect::<Result<Vec<_>, _>>()?;
+            Some(histogram_of(counts))
+        }
+    };
+    Ok((index, prepared.summary(), histogram))
+}
 
 /// Indexes and classifies the input in one read of it, front to back, and
 /// with `stride`, takes [`node_histogram`]'s histogram on the way: every
@@ -2849,6 +2916,55 @@ mod tests {
             };
             for id in (-100..20_000).chain([1 << 40, i64::MAX, i64::MIN]) {
                 assert_eq!(map.get(id), plain(id), "{starts:?} id {id}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_split_with_a_prepared_index_writes_the_same_shards() {
+        use crate::test_pbf;
+        let fixture = test_pbf::sorted_fixture();
+        let mut unsorted = test_pbf::frame(
+            "OSMHeader",
+            &test_pbf::header_payload(&[], &["OsmSchema-V0.6", "DenseNodes"]),
+        );
+        unsorted.extend_from_slice(&fixture[test_pbf::header_frame_len(&fixture)..]);
+        let files = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    (name, std::fs::read(&path).unwrap())
+                })
+                .collect();
+            files.sort();
+            files
+        };
+        let temp = tempfile::tempdir().unwrap();
+        for (name, bytes) in [("sorted", &fixture), ("unsorted", &unsorted)] {
+            let input = temp.path().join(format!("{name}.osm.pbf"));
+            std::fs::write(&input, bytes).unwrap();
+            let options = SplitOptions {
+                layout: SplitLayout::Balanced {
+                    shards: 2,
+                    stride: 1,
+                },
+                compression: SplitCompression::Zlib(1),
+                relations_file: true,
+                dry_run: false,
+            };
+            let plain = temp.path().join(format!("{name}-plain"));
+            split_pbf(&input, &plain, &options, |_| {}).unwrap();
+            // The index's own histogram, and one of another stride, which has
+            // the split sample the nodes itself.
+            for index_stride in [Some(1), Some(2), None] {
+                let prepared = PreparedIndex::build_file(&input, index_stride).unwrap();
+                let indexed = temp.path().join(format!("{name}-{index_stride:?}"));
+                let report =
+                    split_pbf_with_index(&input, &indexed, &options, &prepared, |_| {}).unwrap();
+                assert_eq!(report.passes[0].0, "prepared index");
+                assert_eq!(files(&indexed), files(&plain), "{name} {index_stride:?}");
             }
         }
     }

@@ -3,15 +3,20 @@
 //! Usage:
 //!   cargo run --release --example split_shards -- <in.osm.pbf> <out_dir>
 //!       (--grid <lng,lng,...>/<lat,lat,...> | --balanced <shards> [--stride <n>])
-//!       [--raw | --zlib <level>] [--threads <n>]
+//!       [--raw | --zlib <level>] [--threads <n>] [--index <in.osm.pbf.idx>]
+//!
+//! With `--index`, the split takes the blob index (and, when its stride
+//! matches, the node histogram) from a file `index_pbf` wrote, rather than
+//! reading the input once more for them.
 //!
 //! Writes `shard-NN.osm.pbf`, `relations.osm.pbf` and `shards.spec` (the
 //! `OTC_SHARDS` value for the sharded compile experiment) into `out_dir`, and
 //! prints a JSON report with each pass's time and the process's peak memory.
 
 use osm_pbf_ingest::changes::{
-    ShardLayout, SplitCompression, SplitLayout, SplitOptions, split_pbf,
+    ShardLayout, SplitCompression, SplitLayout, SplitOptions, split_pbf, split_pbf_with_index,
 };
+use osm_pbf_ingest::index_file::PreparedIndex;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -36,6 +41,7 @@ fn main() -> Result<(), String> {
     let mut balanced = None;
     let mut threads = None;
     let mut dry_run = false;
+    let mut index = None;
     let mut rest = args[2..].iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -56,6 +62,7 @@ fn main() -> Result<(), String> {
             "--balanced" => balanced = Some(rest.next().ok_or("--balanced n")?.parse().unwrap()),
             "--stride" => stride = rest.next().ok_or("--stride n")?.parse().unwrap(),
             "--dry-run" => dry_run = true,
+            "--index" => index = Some(PathBuf::from(rest.next().ok_or("--index path")?)),
             "--raw" => compression = SplitCompression::Raw,
             "--zlib" => {
                 compression =
@@ -83,9 +90,14 @@ fn main() -> Result<(), String> {
         relations_file: !dry_run,
         dry_run,
     };
-    let report = split_pbf(&input, &dir, &options, |stage| {
-        eprintln!("[{:7.1}s] {stage}", start.elapsed().as_secs_f64())
-    })?;
+    let progress = |stage: &str| eprintln!("[{:7.1}s] {stage}", start.elapsed().as_secs_f64());
+    let report = match &index {
+        Some(path) => {
+            let prepared = PreparedIndex::read(path, &input)?;
+            split_pbf_with_index(&input, &dir, &options, &prepared, progress)?
+        }
+        None => split_pbf(&input, &dir, &options, progress)?,
+    };
     let spec = report
         .paths
         .iter()

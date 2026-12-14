@@ -94,6 +94,7 @@ mod binary_layout;
 pub mod blob_index;
 pub mod changes;
 pub mod extract;
+pub mod index_file;
 mod locate;
 mod model;
 pub mod node_store;
