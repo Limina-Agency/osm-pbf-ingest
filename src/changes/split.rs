@@ -43,6 +43,7 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::time::Instant;
 
 /// Node or way blobs one task decodes together: about a block's worth of
@@ -491,13 +492,15 @@ pub struct ShardReport {
 /// A node-id to shard map: runs of consecutive (present) ids in one shard.
 ///
 /// Stored per bucket of `1 << BUCKET_BITS` ids: the runs starting in the
-/// bucket as packed `offset << 8 | shard` entries, led by one at offset 0
+/// bucket as packed `offset << SHARD_BITS | shard` entries, led by one at offset 0
 /// for the run covering the bucket's first id. A lookup reads two adjacent
 /// bucket heads and a few adjacent entries, about two cache misses, where a
 /// search of the run starts took four or more, and the map is half the size.
 struct NodeMap {
     heads: Vec<u32>,
-    entries: Vec<u32>,
+    entries: Vec<Entry>,
+    /// The first run's start: no run covers an id before it.
+    first: i64,
     /// The shard of the last run, for ids past the last bucket.
     tail: Option<u16>,
     runs: usize,
@@ -506,9 +509,28 @@ struct NodeMap {
     plain: Option<(Vec<i64>, Vec<u16>)>,
 }
 
-const BUCKET_BITS: u32 = 12;
-/// An entry's shard when no run covers the bucket's first id.
-const NO_SHARD: u32 = 0xFF;
+const BUCKET_BITS: u32 = 10;
+
+/// A node map entry: `offset << SHARD_BITS | shard`. A 10-bit offset in
+/// the bucket and a 6-bit shard fit two bytes, where 4096-id buckets took
+/// four (Europe: about 0.75 GiB with the extra bucket heads, where four-byte
+/// entries took 1.37; the heads of the 13 billion ids an extract's node ids
+/// reach take 50 MiB, whatever its size).
+type Entry = u16;
+const SHARD_BITS: u32 = 6;
+/// An entry's shard bits.
+const SHARD_MASK: u32 = (1 << SHARD_BITS) - 1;
+const _: () = assert!(MAX_SHARDS <= 1 << SHARD_BITS);
+
+#[inline]
+fn entry(offset: u32, shard: u32) -> Entry {
+    (offset << SHARD_BITS | shard) as Entry
+}
+
+#[inline]
+fn unpack(entry: Entry) -> u32 {
+    u32::from(entry)
+}
 
 /// A list grown a chunk at a time and made one list at the end, so that
 /// growing it never holds the old copy beside one twice its size, as a
@@ -573,8 +595,10 @@ impl<T: Copy> Chunked<T> {
 /// the map falls back to the plain search.
 struct NodeMapBuilder {
     heads: Vec<u32>,
-    entries: Chunked<u32>,
+    entries: Chunked<Entry>,
     cover: u32,
+    /// The first run's start: before it, no run covers a bucket's first id.
+    first: Option<i64>,
     last: Option<i64>,
     last_shard: Option<u16>,
     runs: usize,
@@ -586,7 +610,8 @@ impl NodeMapBuilder {
         Self {
             heads: Vec::new(),
             entries: Chunked::new(),
-            cover: NO_SHARD,
+            cover: 0,
+            first: None,
             last: None,
             last_shard: None,
             runs: 0,
@@ -600,7 +625,7 @@ impl NodeMapBuilder {
         if self.plain.is_none()
             && (start < 0
                 || self.last.is_some_and(|last| start <= last)
-                || u32::from(shard) >= NO_SHARD)
+                || u32::from(shard) > SHARD_MASK)
         {
             self.plain = Some(self.read_back());
         }
@@ -612,11 +637,12 @@ impl NodeMapBuilder {
         let bucket = (start >> BUCKET_BITS) as usize;
         while self.heads.len() <= bucket {
             self.heads.push(self.entries.len() as u32);
-            self.entries.push(self.cover);
+            self.entries.push(entry(0, self.cover));
         }
         let offset = (start & ((1 << BUCKET_BITS) - 1)) as u32;
         self.cover = u32::from(shard);
-        self.entries.push(offset << 8 | self.cover);
+        self.entries.push(entry(offset, self.cover));
+        self.first.get_or_insert(start);
         self.last = Some(start);
     }
 
@@ -629,9 +655,10 @@ impl NodeMapBuilder {
         for (bucket, low) in heads.iter().enumerate() {
             let high = heads.get(bucket + 1).map_or(entries.len(), |h| *h as usize);
             let base = (bucket as i64) << BUCKET_BITS;
-            for entry in &entries[*low as usize + 1..high] {
-                starts.push(base + i64::from(entry >> 8));
-                shards.push((entry & 0xFF) as u16);
+            for packed in &entries[*low as usize + 1..high] {
+                let packed = unpack(*packed);
+                starts.push(base + i64::from(packed >> SHARD_BITS));
+                shards.push((packed & SHARD_MASK) as u16);
             }
         }
         (starts, shards)
@@ -642,6 +669,7 @@ impl NodeMapBuilder {
             return NodeMap {
                 heads: Vec::new(),
                 entries: Vec::new(),
+                first: i64::MAX,
                 tail: None,
                 runs: self.runs,
                 plain: Some((starts, shards)),
@@ -654,6 +682,7 @@ impl NodeMapBuilder {
         NodeMap {
             heads: self.heads,
             entries: self.entries.into_vec(),
+            first: self.first.unwrap_or(i64::MAX),
             tail: self.last_shard,
             runs: self.runs,
             plain: None,
@@ -677,7 +706,7 @@ impl NodeMap {
             .plain
             .as_ref()
             .map_or(0, |(starts, shards)| starts.len() * 8 + shards.len() * 2);
-        (self.heads.len() * 4 + self.entries.len() * 4 + plain) as u64
+        (self.heads.len() * 4 + self.entries.len() * size_of::<Entry>() + plain) as u64
     }
 
     #[inline]
@@ -686,8 +715,8 @@ impl NodeMap {
             let index = starts.partition_point(|start| *start <= id);
             return (index > 0).then(|| shards[index - 1]);
         }
-        if id < 0 {
-            // Every run starts at 0 or above.
+        if id < self.first {
+            // Every run starts at or after the first.
             return None;
         }
         let bucket = (id >> BUCKET_BITS) as usize;
@@ -704,13 +733,12 @@ impl NodeMap {
             // or before the id, counted without a branch per entry.
             entries[1..]
                 .iter()
-                .map(|entry| usize::from(entry >> 8 <= offset))
+                .map(|packed| usize::from(unpack(*packed) >> SHARD_BITS <= offset))
                 .sum::<usize>()
         } else {
-            entries.partition_point(|entry| entry >> 8 <= offset) - 1
+            entries.partition_point(|packed| unpack(*packed) >> SHARD_BITS <= offset) - 1
         };
-        let shard = entries[at] & 0xFF;
-        (shard != NO_SHARD).then_some(shard as u16)
+        Some((unpack(entries[at]) & SHARD_MASK) as u16)
     }
 
     /// [`get`](Self::get) for every id of `ids`, into `out`. The bucket
@@ -865,6 +893,22 @@ impl IdMasks {
         Ok(Self { words, masks })
     }
 
+    /// `words`, ids in order and each once, given the set `numbers[i]`
+    /// instead of their own, in their own room.
+    fn in_place(
+        mut words: Vec<u64>,
+        numbers: &[AtomicU16],
+        table: &SetTable,
+    ) -> Result<Self, String> {
+        for (word, number) in words.iter_mut().zip(numbers) {
+            *word = Self::word(Self::id(*word), number.load(Relaxed))?;
+        }
+        Ok(Self {
+            words,
+            masks: table.masks(),
+        })
+    }
+
     fn len(&self) -> usize {
         self.words.len()
     }
@@ -901,6 +945,39 @@ impl IdMasks {
 
     fn get(&self, id: i64) -> u64 {
         self.mask_from(self.position(id), id)
+    }
+}
+
+/// An area relation's member way and the relation's number, in one word:
+/// the way's id over the number, so that the words sort as the pairs would
+/// (Europe: 44 million of them, 349 MiB, where pairs of an `i64` and a
+/// `u32` took 697).
+struct MemberOf;
+
+/// Relation numbers below 2^26 (67 million; the planet has 14 million
+/// relations), way ids from -2^37 to 2^37.
+const MEMBER_RELATION_BITS: u32 = 26;
+const MEMBER_WAY_BIAS: i64 = 1 << 37;
+
+impl MemberOf {
+    fn word(way: i64, relation: u32) -> Result<u64, String> {
+        if !(-MEMBER_WAY_BIAS..MEMBER_WAY_BIAS).contains(&way) {
+            return Err(format!("way {way} is too large to split"));
+        }
+        if relation >> MEMBER_RELATION_BITS != 0 {
+            return Err(format!("{relation} relations are too many to split"));
+        }
+        Ok(((way + MEMBER_WAY_BIAS) as u64) << MEMBER_RELATION_BITS | u64::from(relation))
+    }
+
+    #[inline]
+    fn way(word: u64) -> i64 {
+        (word >> MEMBER_RELATION_BITS) as i64 - MEMBER_WAY_BIAS
+    }
+
+    #[inline]
+    fn relation(word: u64) -> u32 {
+        (word & ((1 << MEMBER_RELATION_BITS) - 1)) as u32
     }
 }
 
@@ -1616,7 +1693,7 @@ pub fn split_pbf(
     }
     let mut relation_ids: Chunked<i64> = Chunked::new();
     let mut relation_area: Chunked<bool> = Chunked::new();
-    let mut area_ways: Chunked<(i64, u32)> = Chunked::new();
+    let mut area_ways: Chunked<u64> = Chunked::new();
     let mut area_nodes: Chunked<(i64, u32)> = Chunked::new();
     let mut member_ways: Chunked<i64> = Chunked::new();
     let mut node_map = NodeMapBuilder::new();
@@ -1719,7 +1796,9 @@ pub fn split_pbf(
             let base = relation_ids.len() as u32;
             relation_ids.extend(out.ids);
             relation_area.extend(out.area);
-            area_ways.extend(out.area_ways.into_iter().map(|(w, r)| (w, r + base)));
+            for (way, relation) in out.area_ways {
+                area_ways.push(MemberOf::word(way, relation + base)?);
+            }
             area_nodes.extend(out.area_nodes.into_iter().map(|(n, r)| (n, r + base)));
             member_ways.extend(out.member_ways);
             Ok(())
@@ -1771,8 +1850,8 @@ pub fn split_pbf(
                     // Only area relation member ways matter here; the
                     // write pass counts the ways that cross.
                     let id = way.id();
-                    let first = seek(area_ways, &mut area_at, id, |(w, _)| *w);
-                    if area_ways.get(first).is_none_or(|(w, _)| *w != id) {
+                    let first = seek(area_ways, &mut area_at, id, |w| MemberOf::way(*w));
+                    if area_ways.get(first).is_none_or(|w| MemberOf::way(*w) != id) {
                         continue;
                     }
                     way.node_ids(&block, &mut node_ids)?;
@@ -1781,8 +1860,11 @@ pub fn split_pbf(
                         .iter()
                         .flatten()
                         .fold(0u64, |mask, shard| mask | bit(*shard));
-                    for (_, relation) in area_ways[first..].iter().take_while(|(w, _)| *w == id) {
-                        out.push((*relation, mask));
+                    for word in area_ways[first..]
+                        .iter()
+                        .take_while(|w| MemberOf::way(**w) == id)
+                    {
+                        out.push((MemberOf::relation(*word), mask));
                     }
                 }
             }
@@ -1815,12 +1897,18 @@ pub fn split_pbf(
         let mut next = 0usize;
         for slot in member_ways.iter_mut() {
             let id = *slot;
-            while area_ways_owned.get(next).is_some_and(|(w, _)| *w < id) {
+            while area_ways_owned
+                .get(next)
+                .is_some_and(|w| MemberOf::way(*w) < id)
+            {
                 next += 1;
             }
             let mut completes = 0u64;
-            while let Some((_, relation)) = area_ways_owned.get(next).filter(|(w, _)| *w == id) {
-                completes |= relation_masks[*relation as usize];
+            while let Some(word) = area_ways_owned
+                .get(next)
+                .filter(|w| MemberOf::way(**w) == id)
+            {
+                completes |= relation_masks[MemberOf::relation(*word) as usize];
                 next += 1;
             }
             let number = set_table.number_cached(&mut cache, completes)?;
@@ -1841,14 +1929,20 @@ pub fn split_pbf(
             .collect(),
     )?;
     let mut need_chunks: Vec<Vec<u64>> = Vec::new();
-    let mut member_mask_chunks: Vec<Vec<u64>> = Vec::new();
+    // Each relation member way's shards, as a set number by its place in
+    // `member_words`: written straight into place by the windows, rather
+    // than gathered as words of their own (Europe: 96 MiB, not 384).
+    let empty_set = set_table.number(0)?;
+    let member_numbers: Vec<AtomicU16> = (0..member_words.len())
+        .map(|_| AtomicU16::new(empty_set))
+        .collect();
+    let member_numbers_ref = &member_numbers;
     let set_table_ref = &set_table;
     let member_words_ref = &member_words;
     let completions_ref = &completions;
     struct WaysWindow {
         frames: ShardFrames,
         needs: Vec<u64>,
-        member_masks: Vec<u64>,
         written: Vec<u64>,
         extra: u64,
         for_relations: u64,
@@ -1870,7 +1964,6 @@ pub fn split_pbf(
             let mut out = WaysWindow {
                 frames: Vec::new(),
                 needs: Vec::new(),
-                member_masks: Vec::new(),
                 written: vec![0; shards],
                 extra: 0,
                 for_relations: 0,
@@ -1892,11 +1985,11 @@ pub fn split_pbf(
                         .iter()
                         .flatten()
                         .fold(0u64, |mask, shard| mask | bit(*shard));
-                    let member = seek(member_words_ref, &mut member_at, way_id, |w| {
+                    let position = seek(member_words_ref, &mut member_at, way_id, |w| {
                         IdMasks::id(*w)
                     });
                     let member = member_words_ref
-                        .get(member)
+                        .get(position)
                         .filter(|word| IdMasks::id(**word) == way_id);
                     let completes =
                         member.map_or(0, |word| completions_ref[(word & 0xFFFF) as usize]);
@@ -1921,7 +2014,24 @@ pub fn split_pbf(
                     }
                     if member.is_some() {
                         let number = set_table_ref.number_cached(&mut set_cache, mask)?;
-                        out.member_masks.push(IdMasks::word(way_id, number)?);
+                        let slot = &member_numbers_ref[position];
+                        if let Err(mut current) =
+                            slot.compare_exchange(empty_set, number, Relaxed, Relaxed)
+                        {
+                            // The way came before (a file holding it twice):
+                            // its shards are joined.
+                            loop {
+                                let masks = set_table_ref.masks();
+                                let joined = set_table_ref.number_cached(
+                                    &mut set_cache,
+                                    masks[usize::from(current)] | mask,
+                                )?;
+                                match slot.compare_exchange(current, joined, Relaxed, Relaxed) {
+                                    Ok(_) => break,
+                                    Err(now) => current = now,
+                                }
+                            }
+                        }
                     }
                     for shard in each(mask) {
                         out.written[shard] += 1;
@@ -1946,7 +2056,6 @@ pub fn split_pbf(
         |out| {
             ways_section.write(out.frames)?;
             need_chunks.push(out.needs);
-            member_mask_chunks.push(out.member_masks);
             for (shard, written) in out.written.iter().enumerate() {
                 report.shards[shard].ways += written;
             }
@@ -1962,7 +2071,9 @@ pub fn split_pbf(
         .map(|(path, _)| path)
         .collect();
     // The relation member ways are not looked at again.
-    drop(member_words);
+    let member_way_masks = IdMasks::in_place(member_words, &member_numbers, &set_table)?;
+    let member_numbers_bytes = (member_numbers.len() * 2) as u64;
+    drop(member_numbers);
     // Area relation member nodes go to every shard of the relation.
     let mut area_node_needs = Vec::new();
     for (node, relation) in &area_nodes {
@@ -1973,23 +2084,19 @@ pub fn split_pbf(
     }
     need_chunks.push(area_node_needs);
     let needs = IdMasks::from_chunks(need_chunks, &set_table)?;
-    let member_way_masks = IdMasks::from_chunks(member_mask_chunks, &set_table)?;
     lap(&mut report, "ways: write");
     {
         let size = |len: usize, each: usize| (len * each) as u64;
         report.held = vec![
             ("node map".into(), node_map.bytes()),
             ("foreign node needs".into(), needs.bytes()),
-            ("area relation member ways".into(), size(area_way_count, 16)),
+            ("area relation member ways".into(), size(area_way_count, 8)),
             (
                 "area relation member nodes".into(),
                 size(area_nodes.len(), 16),
             ),
             ("relation member ways".into(), size(member_way_count, 8)),
-            (
-                "relation member way shards".into(),
-                member_way_masks.bytes(),
-            ),
+            ("relation member way shards".into(), member_numbers_bytes),
             (
                 "relation ids, index and shards".into(),
                 size(relation_ids.len(), 8 + 1 + 8 + 16),
@@ -2685,6 +2792,32 @@ mod tests {
     }
 
     #[test]
+    fn member_words_keep_the_pairs_and_their_order() {
+        let pairs = [
+            (-(1i64 << 37), 0u32),
+            (-1, 5),
+            (0, 0),
+            (0, (1 << 26) - 1),
+            (7, 3),
+            (7, 4),
+            ((1 << 37) - 1, 1),
+        ];
+        let words: Vec<u64> = pairs
+            .iter()
+            .map(|(way, relation)| MemberOf::word(*way, *relation).unwrap())
+            .collect();
+        assert!(words.windows(2).all(|pair| pair[0] < pair[1]));
+        for ((way, relation), word) in pairs.iter().zip(&words) {
+            assert_eq!(
+                (MemberOf::way(*word), MemberOf::relation(*word)),
+                (*way, *relation)
+            );
+        }
+        assert!(MemberOf::word(1 << 37, 0).is_err());
+        assert!(MemberOf::word(1, 1 << 26).is_err());
+    }
+
+    #[test]
     fn node_map_edge_cases_match_a_plain_search() {
         let cases: Vec<Vec<i64>> = vec![
             vec![],
@@ -2699,9 +2832,16 @@ mod tests {
             // Out of order after runs in several buckets, one at a bucket's
             // first id: the runs read back as they came.
             vec![0, 4_096, 4_100, 9_000, 20, 30_000],
+            // Runs on and either side of every bucket edge.
+            (1..40)
+                .flat_map(|i| [i * 1_024 - 1, i * 1_024, i * 1_024 + 1])
+                .collect(),
         ];
         for starts in cases {
-            let shards: Vec<u16> = (0..starts.len()).map(|i| (i % 5) as u16).collect();
+            // The highest shard too.
+            let shards: Vec<u16> = (0..starts.len())
+                .map(|i| if i % 3 == 0 { 63 } else { (i % 5) as u16 })
+                .collect();
             let map = NodeMap::new(starts.clone(), shards.clone());
             let plain = |id: i64| {
                 let index = starts.partition_point(|start| *start <= id);
