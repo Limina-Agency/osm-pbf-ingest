@@ -1300,11 +1300,69 @@ impl Input<'_> {
     }
 }
 
-fn inflate_window(map: &[u8], window: &[BlobLocation]) -> Result<Vec<Vec<u8>>, String> {
+/// The most block buffers a thread keeps: a window's.
+const POOLED_BLOCKS: usize = WINDOW;
+
+thread_local! {
+    static BLOCKS: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A buffer to inflate blocks into, taken from this thread's pool and given
+/// back to it when dropped: inflating every block into a buffer of its own,
+/// zeroed first, cost a memset and fresh pages per block.
+struct BlockBuffer {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl BlockBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: BLOCKS
+                .with(|pool| pool.borrow_mut().pop())
+                .unwrap_or_default(),
+            len: 0,
+        }
+    }
+
+    /// Inflates the block at `location` into the buffer; its bytes.
+    fn read(
+        &mut self,
+        map: &[u8],
+        location: &BlobLocation,
+        inflater: &mut flate2::Decompress,
+    ) -> Result<&[u8], String> {
+        self.len = split_encode::read_block_into(map, location, inflater, &mut self.bytes)?;
+        Ok(self.bytes())
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl Drop for BlockBuffer {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        let _ = BLOCKS.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < POOLED_BLOCKS {
+                pool.push(bytes);
+            }
+        });
+    }
+}
+
+/// Every block of a window, inflated.
+fn inflate_window(map: &[u8], window: &[BlobLocation]) -> Result<Vec<BlockBuffer>, String> {
     let mut inflater = flate2::Decompress::new(true);
     window
         .iter()
-        .map(|location| split_encode::read_block(map, location, &mut inflater))
+        .map(|location| {
+            let mut buffer = BlockBuffer::new();
+            buffer.read(map, location, &mut inflater)?;
+            Ok(buffer)
+        })
         .collect()
 }
 
@@ -1567,18 +1625,23 @@ pub fn split_pbf(
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
             let mut near = NearLocator::new(locator);
+            let mut buffer = BlockBuffer::new();
+            let mut peeked;
             for location in window {
                 // A file not declared sorted has its way blobs looked at
                 // too, only to note that they hold ways.
-                let bytes = if classified {
-                    split_encode::read_block(map, location, &mut inflater)?
+                let bytes: &[u8] = if classified {
+                    buffer.read(map, location, &mut inflater)?
                 } else {
                     match split_encode::read_block_unless_only_ways(map, location, &mut inflater)? {
                         Peeked::OnlyWays => {
                             out.kinds.push([false, true, false]);
                             continue;
                         }
-                        Peeked::Block(bytes) => bytes,
+                        Peeked::Block(bytes) => {
+                            peeked = bytes;
+                            &peeked
+                        }
                     }
                 };
                 // Way groups stay on the wire: this pass only notes them.
@@ -1700,9 +1763,10 @@ pub fn split_pbf(
             let mut node_shards = Vec::new();
             let mut inflater = flate2::Decompress::new(true);
             let mut area_at = 0usize;
+            let mut buffer = BlockBuffer::new();
             for location in window {
-                let bytes = split_encode::read_block(map, location, &mut inflater)?;
-                let block = Block::decode_with(&bytes, Decoding::Wire)?;
+                let bytes = buffer.read(map, location, &mut inflater)?;
+                let block = Block::decode_with(bytes, Decoding::Wire)?;
                 for way in ways_of(&block) {
                     ways += 1;
                     // Only area relation member ways matter here; the
@@ -1799,7 +1863,7 @@ pub fn split_pbf(
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
                 .iter()
-                .map(|bytes| Block::decode_with(bytes, Decoding::Wire))
+                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::Wire))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut framer = Framer::new(compression);
             let mut encoders: Vec<ShardEncoder<'_>> =
@@ -1966,9 +2030,11 @@ pub fn split_pbf(
         &input,
         |_, window| {
             let bytes = inflate_window(map, window)?;
+            // The nodes write wants no ways (an unsorted file's node blobs
+            // may hold some).
             let blocks = bytes
                 .iter()
-                .map(|bytes| Block::decode(bytes))
+                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::WireWithoutWays))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut framer = Framer::new(compression);
             let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
@@ -2059,9 +2125,10 @@ pub fn split_pbf(
             let mut cursor = node_map.cursor();
             let mut out: Vec<(u64, Vec<i64>)> = Vec::new();
             let mut inflater = flate2::Decompress::new(true);
+            let mut buffer = BlockBuffer::new();
             for location in window {
-                let bytes = split_encode::read_block(map, location, &mut inflater)?;
-                let block = Block::decode(&bytes)?;
+                let bytes = buffer.read(map, location, &mut inflater)?;
+                let block = Block::decode(bytes)?;
                 let mut members = Vec::new();
                 for group in block.groups() {
                     for relation in group.relations.iter() {
@@ -2150,7 +2217,7 @@ pub fn split_pbf(
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
                 .iter()
-                .map(|bytes| Block::decode(bytes))
+                .map(|bytes| Block::decode(bytes.bytes()))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut framer = Framer::new(compression);
             let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
@@ -2310,13 +2377,14 @@ type Cells = HashMap<(i32, i32), u64>;
 
 fn blob_cells(map: &[u8], location: &BlobLocation) -> Result<Cells, String> {
     let mut cells = HashMap::default();
-    let bytes = split_encode::read_block(map, location, &mut flate2::Decompress::new(true))?;
-    let block = Block::decode(&bytes)?;
+    let mut buffer = BlockBuffer::new();
+    let bytes = buffer.read(map, location, &mut flate2::Decompress::new(true))?;
+    let block = Block::decode_with(bytes, Decoding::WireWithoutWays)?;
     let mut pairs = Vec::new();
-    for group in block.groups() {
+    for group in block.each_group() {
         for_each_node(
             &block,
-            Group::View(group),
+            group,
             false,
             &mut pairs,
             |node, _, _| {

@@ -114,12 +114,16 @@ struct Recent {
 const RECENT_BITS: u32 = 8;
 
 impl<'s> Strings<'s> {
-    fn new() -> Self {
+    fn with(encoded: Vec<u8>, mut recent: Vec<Recent>) -> Self {
+        // A pooled table's slots are marked empty again: generations count
+        // from 1 in each encoder.
+        recent.clear();
+        recent.resize(1 << RECENT_BITS, Recent::default());
         let mut strings = Self {
             lookup: FxHashMap::default(),
-            encoded: Vec::new(),
+            encoded,
             count: 0,
-            recent: vec![Recent::default(); 1 << RECENT_BITS],
+            recent,
             generation: 0,
         };
         strings.clear();
@@ -243,6 +247,29 @@ impl Framer {
     }
 }
 
+/// The buffers of a [`ShardEncoder`], which hold no borrowed strings and
+/// outlive it: a window makes one encoder per shard, and each of its
+/// buffers grows to a block's worth, so making them afresh in every window
+/// was most of what the splitter allocated (and what the allocator kept
+/// around: Germany's peak memory was half that).
+#[derive(Default)]
+struct Buffers {
+    lists: [Vec<u8>; 10],
+    encoded: Vec<u8>,
+    recent: Vec<Recent>,
+}
+
+/// The most [`Buffers`] a thread keeps: one per shard of a window, and the
+/// relations file's.
+const POOLED: usize = 65;
+
+/// The largest buffer the pool keeps, in bytes.
+const POOLED_CAPACITY: usize = 64 << 10;
+
+thread_local! {
+    static POOL: std::cell::RefCell<Vec<Buffers>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Builds one shard's blocks of one kind, a block at a time, and frames
 /// each block as it fills: the frames `split::frames` made of the same
 /// objects.
@@ -268,22 +295,33 @@ pub(crate) struct ShardEncoder<'s> {
 }
 
 impl<'s> ShardEncoder<'s> {
+    /// An encoder, with buffers this thread's last encoders left behind.
     pub(crate) fn new(kind: Kind) -> Self {
+        let buffers = POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        let [ids, lats, lons, keys_vals, body, message, keys, vals, roles, payload] =
+            buffers.lists.map(|mut list| {
+                list.clear();
+                list
+            });
+        let mut encoded = buffers.encoded;
+        encoded.clear();
         Self {
             kind,
-            strings: Strings::new(),
+            strings: Strings::with(encoded, buffers.recent),
             count: 0,
-            ids: Vec::new(),
-            lats: Vec::new(),
-            lons: Vec::new(),
-            keys_vals: Vec::new(),
+            ids,
+            lats,
+            lons,
+            keys_vals,
             last: (0, 0, 0),
-            body: Vec::new(),
-            message: Vec::new(),
-            keys: Vec::new(),
-            vals: Vec::new(),
-            roles: Vec::new(),
-            payload: Vec::new(),
+            body,
+            message,
+            keys,
+            vals,
+            roles,
+            payload,
             frames: Vec::new(),
             written: 0,
         }
@@ -447,6 +485,45 @@ impl<'s> ShardEncoder<'s> {
     }
 }
 
+impl Drop for ShardEncoder<'_> {
+    /// Leaves the buffers to this thread's next encoders.
+    fn drop(&mut self) {
+        use std::mem::take;
+        let buffers = Buffers {
+            lists: [
+                take(&mut self.ids),
+                take(&mut self.lats),
+                take(&mut self.lons),
+                take(&mut self.keys_vals),
+                take(&mut self.body),
+                take(&mut self.message),
+                take(&mut self.keys),
+                take(&mut self.vals),
+                take(&mut self.roles),
+                take(&mut self.payload),
+            ],
+            encoded: take(&mut self.strings.encoded),
+            recent: take(&mut self.strings.recent),
+        };
+        // A buffer that grew past the usual size of a shard's share of a
+        // window is let go: kept, every pooled buffer would in time grow to
+        // the largest share any window had.
+        let mut buffers = buffers;
+        for list in buffers.lists.iter_mut().chain([&mut buffers.encoded]) {
+            if list.capacity() > POOLED_CAPACITY {
+                *list = Vec::new();
+            }
+        }
+        // A thread that is exiting has no pool left to fill.
+        let _ = POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < POOLED {
+                pool.push(buffers);
+            }
+        });
+    }
+}
+
 /// A way's node refs as the packed `refs` list: deltas, zigzag-encoded.
 pub(crate) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
     out.clear();
@@ -455,6 +532,39 @@ pub(crate) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
         put_varint(out, zigzag(id.wrapping_sub(previous)));
         previous = id;
     }
+}
+
+/// [`read_block`] into `out`, a buffer kept from block to block: returns
+/// the block's length, its bytes being `out[..length]`. A buffer that
+/// already holds that many bytes is inflated into as it is, not cleared
+/// first, so the bytes past the block are left over from earlier ones.
+pub(crate) fn read_block_into(
+    map: &[u8],
+    location: &BlobLocation,
+    inflater: &mut flate2::Decompress,
+    out: &mut Vec<u8>,
+) -> Result<usize, String> {
+    let payload = super::base::payload(map, location)?;
+    let blob = BlobView::decode_view(payload)
+        .map_err(|error| format!("blob {}: {error}", location.index))?;
+    if let Some(BlobDataView::ZlibData(data)) = blob.data {
+        let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+        if expected > 0 && expected <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize {
+            if out.len() < expected {
+                out.resize(expected, 0);
+            }
+            let wrote = DEFLATE
+                .with(|deflate| deflate.borrow_mut().zlib_decompress(data, &mut out[..expected]))
+                .ok();
+            if wrote == Some(expected) {
+                return Ok(expected);
+            }
+        }
+    }
+    let block = read_block(map, location, inflater)?;
+    let len = block.len();
+    *out = block;
+    Ok(len)
 }
 
 /// One blob's `PrimitiveBlock` bytes, inflated when compressed: what
