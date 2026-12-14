@@ -162,7 +162,11 @@ impl ShardLayout {
         let mut nodes = Vec::new();
         match flatten(root, &mut nodes) {
             leaf if leaf & FLAT_LEAF != 0 => Locator::One((leaf & !FLAT_LEAF) as u16),
-            _ => Locator::Flat(nodes),
+            _ => {
+                let mut areas = vec![EMPTY_AREA; usize::from(nodes_max_shard(&nodes)) + 1];
+                leaf_areas(&nodes, 0, FULL_AREA, &mut areas);
+                Locator::Flat(nodes, areas)
+            }
         }
     }
 
@@ -298,6 +302,39 @@ impl ShardLayout {
 
 const FLAT_LEAF: u32 = 1 << 31;
 
+/// A leaf's area as the walk down the tree bounds it: south and west
+/// inclusive, north and east exclusive, in 1e-7 degrees, as `i64` so that
+/// the open sides can reach past every `i32`.
+type Area = [i64; 4];
+const FULL_AREA: Area = [i32::MIN as i64, i32::MAX as i64 + 1, i32::MIN as i64, i32::MAX as i64 + 1];
+const EMPTY_AREA: Area = [0, 0, 0, 0];
+
+fn nodes_max_shard(nodes: &[FlatSplit]) -> u16 {
+    nodes
+        .iter()
+        .flat_map(|node| node.children)
+        .filter(|child| child & FLAT_LEAF != 0)
+        .map(|child| (child & !FLAT_LEAF) as u16)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Each leaf's [`Area`], from split `index` whose area is `area`.
+fn leaf_areas(nodes: &[FlatSplit], index: usize, area: Area, areas: &mut [Area]) {
+    let node = &nodes[index];
+    // `[south, north, west, east]`: a vertical split cuts the longitudes.
+    let (low_side, high_side) = if node.vertical { (3, 2) } else { (1, 0) };
+    for (side, child) in [(low_side, node.children[0]), (high_side, node.children[1])] {
+        let mut part = area;
+        part[side] = i64::from(node.at);
+        if child & FLAT_LEAF != 0 {
+            areas[(child & !FLAT_LEAF) as usize] = part;
+        } else {
+            leaf_areas(nodes, child as usize, part, areas);
+        }
+    }
+}
+
 struct FlatSplit {
     vertical: bool,
     at: i32,
@@ -310,7 +347,8 @@ struct FlatSplit {
 enum Locator<'a> {
     Layout(&'a ShardLayout),
     One(u16),
-    Flat(Vec<FlatSplit>),
+    /// The splits, and each shard's [`Area`].
+    Flat(Vec<FlatSplit>, Vec<Area>),
 }
 
 impl Locator<'_> {
@@ -319,7 +357,7 @@ impl Locator<'_> {
         match self {
             Self::Layout(layout) => layout.shard(lat, lon),
             Self::One(shard) => *shard,
-            Self::Flat(nodes) => {
+            Self::Flat(nodes, _) => {
                 let mut index = 0usize;
                 loop {
                     let node = &nodes[index];
@@ -332,6 +370,42 @@ impl Locator<'_> {
                 }
             }
         }
+    }
+}
+
+/// [`Locator::shard`] for locations in file order, remembering the last
+/// shard's area: consecutive nodes mostly lie in one shard (Europe: 3.9
+/// billion nodes in 335 million runs), and four comparisons that come out
+/// as they did last time cost less than a walk down the tree, whose turns
+/// the processor can't predict.
+struct NearLocator<'l, 'a> {
+    locator: &'l Locator<'a>,
+    area: Area,
+    shard: u16,
+}
+
+impl<'l, 'a> NearLocator<'l, 'a> {
+    fn new(locator: &'l Locator<'a>) -> Self {
+        Self {
+            locator,
+            area: EMPTY_AREA,
+            shard: 0,
+        }
+    }
+
+    #[inline]
+    fn shard(&mut self, lat: i32, lon: i32) -> u16 {
+        let (lat, lon) = (i64::from(lat), i64::from(lon));
+        let area = &self.area;
+        if lat >= area[0] && lat < area[1] && lon >= area[2] && lon < area[3] {
+            return self.shard;
+        }
+        let shard = self.locator.shard(lat as i32, lon as i32);
+        if let Locator::Flat(_, areas) = self.locator {
+            self.area = areas[usize::from(shard)];
+            self.shard = shard;
+        }
+        shard
     }
 }
 
@@ -1492,6 +1566,7 @@ pub fn split_pbf(
         |_, window| {
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
+            let mut near = NearLocator::new(locator);
             for location in window {
                 // A file not declared sorted has its way blobs looked at
                 // too, only to note that they hold ways.
@@ -1529,7 +1604,7 @@ pub fn split_pbf(
                         |node, _, _| {
                             kinds[0] = true;
                             out.nodes += 1;
-                            let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
+                            let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
                             if out.runs.last().is_none_or(|last| last.1 != shard) {
                                 out.runs.push((node.id, shard));
                             }
@@ -1904,10 +1979,11 @@ pub fn split_pbf(
             let mut at: Option<usize> = None;
             let mut pairs = Vec::new();
             let mut tags = Vec::new();
+            let mut near = NearLocator::new(locator);
             for block in &blocks {
                 for group in block.each_group() {
                     for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
-                        let shard = locator.shard(node.decimicro_lat, node.decimicro_lon);
+                        let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
                         let mut position = *at.get_or_insert_with(|| needs_ref.position(node.id));
                         while position < needs_ref.len() && needs_ref.id_at(position) < node.id {
                             position += 1;
@@ -2521,14 +2597,28 @@ mod tests {
         for shards in [1, 2, 3, 16, 64] {
             let layout = ShardLayout::balanced(&histogram, shards);
             let locator = layout.locator();
+            let mut cursor = NearLocator::new(&locator);
             for _ in 0..20_000 {
                 let lat = (next() % 1_800_000_000) as i32 - 900_000_000;
                 let lon = (next() % 3_600_000_000) as i64 - 1_800_000_000;
                 let lon = lon as i32;
                 assert_eq!(locator.shard(lat, lon), layout.shard(lat, lon));
-                // On a cut.
+                assert_eq!(cursor.shard(lat, lon), layout.shard(lat, lon));
+                // On a cut, and a step either side of one, after a location
+                // nearby: the cursor's remembered area must end there.
                 let near = 470_000_000 + (next() % 40) as i32 * CELL as i32;
                 assert_eq!(locator.shard(near, near), layout.shard(near, near));
+                for (lat, lon) in [
+                    (near + 1, near + 1),
+                    (near, near),
+                    (near - 1, near),
+                    (near, near - 1),
+                    (near - 1, near - 1),
+                    (i32::MIN, near),
+                    (near, i32::MAX),
+                ] {
+                    assert_eq!(cursor.shard(lat, lon), layout.shard(lat, lon));
+                }
             }
         }
     }
