@@ -1,0 +1,706 @@
+//! A PBF's blob index kept in a file beside it, so that the passes over a
+//! large file need not walk its framing again.
+//!
+//! [`PbfBlobIndex::scan`] reads every frame header of the file. On a file
+//! larger than memory and cold in the page cache, that reads the whole file
+//! from disk: 88 s of Europe's 12-minute split. [`PreparedIndex::build`]
+//! takes the same index from one front-to-back read of the bytes, a
+//! download as it arrives included (`examples/index_pbf.rs` reads standard
+//! input and writes the file on the way), and [`PreparedIndex::write`]
+//! keeps it for the passes that come later.
+//!
+//! Since that read decompresses every block, the prepared index holds more
+//! than the scan finds:
+//!
+//! - what each blob actually holds, and the first and last id of each kind
+//!   of object in it ([`BlobFacts`]), so that a pass looking for given ids
+//!   reads only the blobs whose ranges reach them
+//!   ([`PreparedIndex::blobs_with_ids`]);
+//! - optionally the node histogram the balanced split samples, so that
+//!   [`split_pbf_with_index`](crate::changes::split_pbf_with_index) skips
+//!   both the scan and the sampling.
+//!
+//! The file names the PBF by its length and a hash of its first and last
+//! MiB; [`PreparedIndex::read`] refuses an index whose PBF has changed.
+
+use crate::blob_index::{
+    BlobLocation, BlockContents, ClassifySummary, ObjectKind, PbfBlobIndex, PbfFileHeader,
+    block_contents, header_from_block,
+};
+use crate::changes::split::{Cells, block_cells, histogram_of};
+use crate::osm_block::proto::OSMPBF::{BlobHeader, HeaderBlock};
+use crate::osm_block::{Block, Decoding, Group, for_each_node};
+use buffa::Message as _;
+use std::fs::File;
+use std::hash::Hasher as _;
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const MAGIC: &[u8; 8] = b"OSMPBFIX";
+const VERSION: u32 = 1;
+/// The bytes at each end of the PBF its fingerprint hashes.
+const FINGERPRINT_BYTES: usize = 1 << 20;
+
+/// What one data blob holds, from decompressing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobFacts {
+    /// The kinds of object the blob holds, exactly.
+    pub contents: BlockContents,
+    /// The smallest and largest id of its nodes, ways and relations.
+    pub ids: [Option<(i64, i64)>; 3],
+}
+
+impl BlobFacts {
+    fn kind_index(kind: ObjectKind) -> usize {
+        match kind {
+            ObjectKind::Node => 0,
+            ObjectKind::Way => 1,
+            ObjectKind::Relation => 2,
+        }
+    }
+
+    /// Its ids of `kind`, smallest and largest.
+    pub fn ids(&self, kind: ObjectKind) -> Option<(i64, i64)> {
+        self.ids[Self::kind_index(kind)]
+    }
+}
+
+/// The node histogram of a balanced split: node counts on 0.05-degree cells,
+/// from every `stride`th blob, as
+/// [`node_histogram`](crate::changes::node_histogram) takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeHistogram {
+    pub stride: usize,
+    /// Cell centres, in 1e-7 degrees, and node counts.
+    pub cells: Vec<(i32, i32, u64)>,
+}
+
+/// A blob index taken from one read of a PBF, with what each blob holds.
+#[derive(Debug, Clone)]
+pub struct PreparedIndex {
+    index: PbfBlobIndex,
+    summary: ClassifySummary,
+    facts: Vec<BlobFacts>,
+    histogram: Option<NodeHistogram>,
+    header_location: (u64, u32),
+    fingerprint: u64,
+}
+
+impl PreparedIndex {
+    /// Where [`write`](Self::write) puts the index of `pbf` by default:
+    /// beside it, `.idx` added to its name.
+    pub fn default_path(pbf: &Path) -> PathBuf {
+        let mut name = pbf.as_os_str().to_owned();
+        name.push(".idx");
+        PathBuf::from(name)
+    }
+
+    /// Indexes the PBF `reader` reads, front to back, decompressing every
+    /// blob on the current rayon pool; every byte read is written to `tee`
+    /// as well, if given (a download kept as it arrives). With `stride`, the
+    /// node histogram of a balanced split is taken too.
+    pub fn build(
+        reader: impl Read,
+        mut tee: Option<&mut dyn Write>,
+        stride: Option<usize>,
+    ) -> Result<Self, String> {
+        let stride = stride.map(|stride| stride.max(1));
+        let mut reader = BufReader::with_capacity(8 << 20, reader);
+        let mut ends = Ends::default();
+        let threads = rayon::current_num_threads();
+        let (send, receive) = crossbeam_channel::bounded::<(usize, Vec<u8>)>(4 * threads);
+        let facts: Mutex<Vec<Option<Result<BlobFacts, String>>>> = Mutex::new(Vec::new());
+        let total: Mutex<Cells> = Mutex::new(Cells::default());
+        let mut header = None;
+        let mut locations = Vec::new();
+        let mut offset = 0u64;
+        let read: Result<(), String> = std::thread::scope(|scope| {
+            let (facts, total) = (&facts, &total);
+            scope.spawn(move || {
+                rayon::scope(|workers| {
+                    for _ in 0..threads {
+                        let receive = receive.clone();
+                        workers.spawn(move |_| {
+                            let mut inflater = flate2::Decompress::new(true);
+                            for (index, payload) in receive {
+                                let sample = stride.is_some_and(|stride| index % stride == 0);
+                                let outcome = blob_facts(&payload, index, &mut inflater, sample);
+                                let outcome = outcome.map(|(facts, cells)| {
+                                    if let Some(cells) = cells
+                                        && let Ok(mut total) = total.lock()
+                                    {
+                                        for (cell, count) in cells {
+                                            *total.entry(cell).or_insert(0) += count;
+                                        }
+                                    }
+                                    facts
+                                });
+                                if let Ok(mut facts) = facts.lock() {
+                                    if facts.len() <= index {
+                                        facts.resize(index + 1, None);
+                                    }
+                                    facts[index] = Some(outcome);
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+            let mut frame = Vec::new();
+            loop {
+                frame.clear();
+                let mut length = [0u8; 4];
+                let got = read_up_to(&mut reader, &mut length)?;
+                if got == 0 {
+                    break;
+                }
+                if got < 4 {
+                    return Err(format!("the PBF ends mid-frame at byte {offset}"));
+                }
+                let header_len = u32::from_be_bytes(length) as usize;
+                if header_len == 0 || header_len > 64 * 1024 {
+                    return Err(format!(
+                        "a blob header of {header_len} bytes at byte {offset}"
+                    ));
+                }
+                frame.extend_from_slice(&length);
+                frame.resize(4 + header_len, 0);
+                read_exact(&mut reader, &mut frame[4..], offset)?;
+                let blob_header = BlobHeader::decode_from_slice(&frame[4..])
+                    .map_err(|error| format!("blob header at byte {offset}: {error}"))?;
+                let payload_len = usize::try_from(blob_header.datasize)
+                    .ok()
+                    .filter(|len| *len <= 64 << 20)
+                    .ok_or_else(|| format!("a blob of {} bytes", blob_header.datasize))?;
+                let mut payload = vec![0u8; payload_len];
+                read_exact(&mut reader, &mut payload, offset)?;
+                let payload_offset = offset + frame.len() as u64;
+                for bytes in [&frame[..], &payload[..]] {
+                    ends.add(bytes);
+                    if let Some(tee) = tee.as_mut() {
+                        tee.write_all(bytes).map_err(|error| error.to_string())?;
+                    }
+                }
+                offset = payload_offset + payload_len as u64;
+                match blob_header.r#type.as_str() {
+                    "OSMData" => {
+                        let index = locations.len();
+                        locations.push(BlobLocation {
+                            index,
+                            payload_offset,
+                            payload_len: payload_len as u32,
+                        });
+                        send.send((index, payload))
+                            .map_err(|_| "the index workers stopped".to_string())?;
+                    }
+                    "OSMHeader" if header.is_none() => {
+                        let bytes = inflate(&payload, 0, &mut flate2::Decompress::new(true))?;
+                        let block = HeaderBlock::decode_from_slice(&bytes)
+                            .map_err(|error| format!("OSMHeader: {error}"))?;
+                        header = Some((
+                            header_from_block(block),
+                            (payload_offset, payload_len as u32),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            drop(send);
+            Ok(())
+        });
+        read?;
+        if let Some(tee) = tee.as_mut() {
+            tee.flush().map_err(|error| error.to_string())?;
+        }
+        let (header, header_location) = header.ok_or("the PBF has no OSMHeader block")?;
+        let facts = facts
+            .into_inner()
+            .map_err(|_| "index facts".to_string())?
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or_else(|| Err("a blob was not indexed".into())))
+            .collect::<Result<Vec<_>, _>>()?;
+        if facts.len() != locations.len() {
+            return Err("a blob was not indexed".into());
+        }
+        let histogram = stride.map(|stride| NodeHistogram {
+            stride,
+            cells: sorted(histogram_of([total.into_inner().unwrap_or_default()])),
+        });
+        let known: Vec<BlockContents> = facts.iter().map(|facts| facts.contents).collect();
+        let (index, summary) = PbfBlobIndex::from_known(header, locations, &known, offset);
+        Ok(Self {
+            index,
+            summary,
+            facts,
+            histogram,
+            header_location,
+            fingerprint: ends.fingerprint(offset),
+        })
+    }
+
+    /// [`build`](Self::build) from a file.
+    pub fn build_file(pbf: &Path, stride: Option<usize>) -> Result<Self, String> {
+        let file = File::open(pbf).map_err(|error| format!("{}: {error}", pbf.display()))?;
+        Self::build(file, None, stride)
+    }
+
+    /// The blob index, its content flags as [`PbfBlobIndex::classify`]
+    /// would set them.
+    pub fn index(&self) -> &PbfBlobIndex {
+        &self.index
+    }
+
+    pub fn summary(&self) -> ClassifySummary {
+        self.summary
+    }
+
+    /// What each data blob holds, by its index.
+    pub fn facts(&self) -> &[BlobFacts] {
+        &self.facts
+    }
+
+    pub fn histogram(&self) -> Option<&NodeHistogram> {
+        self.histogram.as_ref()
+    }
+
+    /// The blobs holding an object of `kind` whose id range reaches one of
+    /// `ids`, in file order. `ids` must be sorted.
+    pub fn blobs_with_ids<'a>(
+        &'a self,
+        kind: ObjectKind,
+        ids: &'a [i64],
+    ) -> impl Iterator<Item = &'a BlobLocation> + 'a {
+        self.index
+            .data_blobs()
+            .iter()
+            .zip(&self.facts)
+            .filter(move |(_, facts)| {
+                facts.ids(kind).is_some_and(|(first, last)| {
+                    let at = ids.partition_point(|id| *id < first);
+                    ids.get(at).is_some_and(|id| *id <= last)
+                })
+            })
+            .map(|(location, _)| location)
+    }
+
+    /// Writes the index to `path`.
+    pub fn write(&self, path: &Path) -> Result<(), String> {
+        let mut out = Vec::new();
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&self.index.file_len().to_le_bytes());
+        out.extend_from_slice(&self.fingerprint.to_le_bytes());
+        put_varint(&mut out, self.header_location.0);
+        put_varint(&mut out, u64::from(self.header_location.1));
+        put_varint(&mut out, self.facts.len() as u64);
+        let mut end = 0u64;
+        let mut previous = [0i64; 3];
+        for (location, facts) in self.index.data_blobs().iter().zip(&self.facts) {
+            // The gap from the last payload's end: its frame header.
+            put_varint(&mut out, location.payload_offset - end);
+            put_varint(&mut out, u64::from(location.payload_len));
+            end = location.payload_offset + u64::from(location.payload_len);
+            let contents = facts.contents;
+            let mut bits = u8::from(contents.has_nodes)
+                | u8::from(contents.has_ways) << 1
+                | u8::from(contents.has_relations) << 2;
+            for (kind, ids) in facts.ids.iter().enumerate() {
+                if ids.is_some() {
+                    bits |= 8 << kind;
+                }
+            }
+            out.push(bits);
+            for (kind, ids) in facts.ids.iter().enumerate() {
+                if let Some((first, last)) = ids {
+                    put_varint(&mut out, zigzag(first.wrapping_sub(previous[kind])));
+                    put_varint(&mut out, last.wrapping_sub(*first) as u64);
+                    previous[kind] = *first;
+                }
+            }
+        }
+        match &self.histogram {
+            None => put_varint(&mut out, 0),
+            Some(histogram) => {
+                put_varint(&mut out, histogram.stride as u64);
+                put_varint(&mut out, histogram.cells.len() as u64);
+                for (lat, lon, count) in &histogram.cells {
+                    put_varint(&mut out, zigzag(i64::from(*lat)));
+                    put_varint(&mut out, zigzag(i64::from(*lon)));
+                    put_varint(&mut out, *count);
+                }
+            }
+        }
+        let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let mut file = BufWriter::new(file);
+        file.write_all(&out)
+            .and_then(|()| file.flush())
+            .map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    /// Reads the index of `pbf` from `path`, checking that it is the index
+    /// of that file as it is now.
+    pub fn read(path: &Path, pbf: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
+        let fail = |what: &str| format!("{}: {what}", path.display());
+        let mut at = 0usize;
+        let mut take = |len: usize| -> Result<&[u8], String> {
+            let slice = bytes
+                .get(at..at + len)
+                .ok_or_else(|| fail("the index is cut short"))?;
+            at += len;
+            Ok(slice)
+        };
+        if take(8)? != MAGIC {
+            return Err(fail("not a PBF index"));
+        }
+        let version = u32::from_le_bytes(take(4)?.try_into().unwrap_or_default());
+        if version != VERSION {
+            return Err(fail(&format!("index version {version}, not {VERSION}")));
+        }
+        let file_len = u64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
+        let fingerprint = u64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
+        let mut pbf_file =
+            File::open(pbf).map_err(|error| format!("{}: {error}", pbf.display()))?;
+        let pbf_len = pbf_file
+            .metadata()
+            .map_err(|error| format!("{}: {error}", pbf.display()))?
+            .len();
+        if pbf_len != file_len || file_fingerprint(&mut pbf_file, pbf_len)? != fingerprint {
+            return Err(fail(&format!(
+                "not the index of {} as it is now",
+                pbf.display()
+            )));
+        }
+        let varint = |at: &mut usize| -> Result<u64, String> {
+            crate::wire::varint(&bytes, at).ok_or_else(|| fail("a malformed number"))
+        };
+        let header_location = (varint(&mut at)?, varint(&mut at)? as u32);
+        let count = varint(&mut at)? as usize;
+        let mut locations = Vec::with_capacity(count.min(1 << 24));
+        let mut facts = Vec::with_capacity(count.min(1 << 24));
+        let mut end = 0u64;
+        let mut previous = [0i64; 3];
+        for index in 0..count {
+            let payload_offset = end + varint(&mut at)?;
+            let payload_len =
+                u32::try_from(varint(&mut at)?).map_err(|_| fail("a blob too large"))?;
+            end = payload_offset + u64::from(payload_len);
+            locations.push(BlobLocation {
+                index,
+                payload_offset,
+                payload_len,
+            });
+            let bits = *bytes
+                .get(at)
+                .ok_or_else(|| fail("the index is cut short"))?;
+            at += 1;
+            let mut ids = [None; 3];
+            for (kind, ids) in ids.iter_mut().enumerate() {
+                if bits & (8 << kind) != 0 {
+                    let first = previous[kind].wrapping_add(unzigzag(varint(&mut at)?));
+                    let last = first.wrapping_add(varint(&mut at)? as i64);
+                    *ids = Some((first, last));
+                    previous[kind] = first;
+                }
+            }
+            facts.push(BlobFacts {
+                contents: BlockContents {
+                    has_nodes: bits & 1 != 0,
+                    has_ways: bits & 2 != 0,
+                    has_relations: bits & 4 != 0,
+                },
+                ids,
+            });
+        }
+        let histogram = match varint(&mut at)? as usize {
+            0 => None,
+            stride => {
+                let cells = varint(&mut at)? as usize;
+                let mut list = Vec::with_capacity(cells.min(1 << 24));
+                for _ in 0..cells {
+                    let lat = unzigzag(varint(&mut at)?) as i32;
+                    let lon = unzigzag(varint(&mut at)?) as i32;
+                    list.push((lat, lon, varint(&mut at)?));
+                }
+                Some(NodeHistogram {
+                    stride,
+                    cells: list,
+                })
+            }
+        };
+        if end > file_len {
+            return Err(fail("blobs past the end of the PBF"));
+        }
+        let header = read_header(&mut pbf_file, header_location)
+            .map_err(|error| format!("{}: {error}", pbf.display()))?;
+        let known: Vec<BlockContents> = facts.iter().map(|facts| facts.contents).collect();
+        let (index, summary) = PbfBlobIndex::from_known(header, locations, &known, file_len);
+        Ok(Self {
+            index,
+            summary,
+            facts,
+            histogram,
+            header_location,
+            fingerprint,
+        })
+    }
+}
+
+/// One blob's facts, and its histogram cells when `sample`.
+fn blob_facts(
+    payload: &[u8],
+    index: usize,
+    inflater: &mut flate2::Decompress,
+    sample: bool,
+) -> Result<(BlobFacts, Option<Cells>), String> {
+    let bytes = inflate(payload, index, inflater)?;
+    let block = Block::decode_with(&bytes, Decoding::Wire)?;
+    let mut ids: [Option<(i64, i64)>; 3] = [None; 3];
+    let mut note = |kind: usize, id: i64| {
+        ids[kind] = Some(match ids[kind] {
+            None => (id, id),
+            Some((first, last)) => (first.min(id), last.max(id)),
+        });
+    };
+    let mut pairs = Vec::new();
+    for group in block.each_group() {
+        for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+            note(0, node.id);
+            Ok(())
+        })?;
+        match group {
+            Group::Ways(ways) => ways.iter().for_each(|way| note(1, way.id)),
+            Group::View(view) => {
+                view.ways.iter().for_each(|way| note(1, way.id));
+                view.relations
+                    .iter()
+                    .for_each(|relation| note(2, relation.id));
+            }
+            Group::Dense(_) => {}
+        }
+    }
+    let cells = if sample {
+        Some(block_cells(&block)?)
+    } else {
+        None
+    };
+    Ok((
+        BlobFacts {
+            contents: block_contents(&block),
+            ids,
+        },
+        cells,
+    ))
+}
+
+/// A blob payload's block, inflated.
+fn inflate(
+    payload: &[u8],
+    index: usize,
+    inflater: &mut flate2::Decompress,
+) -> Result<Vec<u8>, String> {
+    let location = BlobLocation {
+        index,
+        payload_offset: 0,
+        payload_len: payload.len() as u32,
+    };
+    crate::changes::split_encode::read_block(payload, &location, inflater)
+}
+
+fn read_header(file: &mut File, (offset, len): (u64, u32)) -> Result<PbfFileHeader, String> {
+    let mut payload = vec![0u8; len as usize];
+    file.seek(SeekFrom::Start(offset))
+        .and_then(|_| file.read_exact(&mut payload))
+        .map_err(|error| error.to_string())?;
+    let bytes = inflate(&payload, 0, &mut flate2::Decompress::new(true))?;
+    let block =
+        HeaderBlock::decode_from_slice(&bytes).map_err(|error| format!("OSMHeader: {error}"))?;
+    Ok(header_from_block(block))
+}
+
+/// The first and the last [`FINGERPRINT_BYTES`] of a stream, kept as it
+/// passes.
+#[derive(Default)]
+struct Ends {
+    head: Vec<u8>,
+    /// The last bytes, as a ring from `tail_at`.
+    tail: Vec<u8>,
+    tail_at: usize,
+}
+
+impl Ends {
+    fn add(&mut self, mut bytes: &[u8]) {
+        if self.head.len() < FINGERPRINT_BYTES {
+            let take = bytes.len().min(FINGERPRINT_BYTES - self.head.len());
+            self.head.extend_from_slice(&bytes[..take]);
+        }
+        if bytes.len() > FINGERPRINT_BYTES {
+            bytes = &bytes[bytes.len() - FINGERPRINT_BYTES..];
+        }
+        for &byte in bytes {
+            if self.tail.len() < FINGERPRINT_BYTES {
+                self.tail.push(byte);
+            } else {
+                self.tail[self.tail_at] = byte;
+                self.tail_at = (self.tail_at + 1) % FINGERPRINT_BYTES;
+            }
+        }
+    }
+
+    fn fingerprint(&self, len: u64) -> u64 {
+        let tail: Vec<u8> = self.tail[self.tail_at..]
+            .iter()
+            .chain(&self.tail[..self.tail_at])
+            .copied()
+            .collect();
+        fingerprint(len, &self.head, &tail)
+    }
+}
+
+fn fingerprint(len: u64, head: &[u8], tail: &[u8]) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    hasher.write_u64(len);
+    hasher.write(head);
+    hasher.write(tail);
+    hasher.finish()
+}
+
+/// [`fingerprint`] of a file, from its first and last MiB.
+fn file_fingerprint(file: &mut File, len: u64) -> Result<u64, String> {
+    let ends = FINGERPRINT_BYTES as u64;
+    let mut head = vec![0u8; len.min(ends) as usize];
+    let mut tail = vec![0u8; len.min(ends) as usize];
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.read_exact(&mut head))
+        .and_then(|()| file.seek(SeekFrom::Start(len - tail.len() as u64)))
+        .and_then(|_| file.read_exact(&mut tail))
+        .map_err(|error| error.to_string())?;
+    Ok(fingerprint(len, &head, &tail))
+}
+
+fn sorted(mut cells: Vec<(i32, i32, u64)>) -> Vec<(i32, i32, u64)> {
+    cells.sort_unstable();
+    cells
+}
+
+fn read_up_to(reader: &mut impl Read, buffer: &mut [u8]) -> Result<usize, String> {
+    let mut got = 0;
+    while got < buffer.len() {
+        match reader.read(&mut buffer[got..]) {
+            Ok(0) => break,
+            Ok(read) => got += read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Ok(got)
+}
+
+fn read_exact(reader: &mut impl Read, buffer: &mut [u8], offset: u64) -> Result<(), String> {
+    if read_up_to(reader, buffer)? < buffer.len() {
+        return Err(format!("the PBF ends mid-frame after byte {offset}"));
+    }
+    Ok(())
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(value as u8 | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn zigzag(value: i64) -> u64 {
+    ((value << 1) ^ (value >> 63)) as u64
+}
+
+fn unzigzag(value: u64) -> i64 {
+    crate::wire::zigzag(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_pbf;
+
+    /// The sorted fixture, or the same data frames behind a header that does
+    /// not claim a sort order.
+    fn sample(sorted: bool) -> Vec<u8> {
+        let fixture = test_pbf::sorted_fixture();
+        if sorted {
+            return fixture;
+        }
+        let mut bytes = test_pbf::frame(
+            "OSMHeader",
+            &test_pbf::header_payload(&[], &["OsmSchema-V0.6", "DenseNodes"]),
+        );
+        bytes.extend_from_slice(&fixture[test_pbf::header_frame_len(&fixture)..]);
+        bytes
+    }
+
+    #[test]
+    fn a_prepared_index_matches_the_scan_and_reads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        for sorted_file in [true, false] {
+            let pbf = dir.path().join(format!("test-{sorted_file}.osm.pbf"));
+            std::fs::write(&pbf, sample(sorted_file)).unwrap();
+            let mut scanned = PbfBlobIndex::scan(&pbf).unwrap();
+            let summary = scanned.classify(&pbf).unwrap();
+
+            let mut copy = Vec::new();
+            let bytes = std::fs::read(&pbf).unwrap();
+            let prepared =
+                PreparedIndex::build(&bytes[..], Some(&mut copy as &mut dyn Write), Some(1))
+                    .unwrap();
+            assert_eq!(copy, bytes);
+            assert_eq!(prepared.index().data_blobs(), scanned.data_blobs());
+            assert_eq!(prepared.index().header(), scanned.header());
+            assert_eq!(prepared.summary().method, summary.method);
+            for location in scanned.data_blobs() {
+                assert_eq!(
+                    prepared.index().contents(location.index),
+                    scanned.contents(location.index)
+                );
+            }
+            let histogram = prepared.histogram().unwrap();
+            let mut expected = crate::changes::node_histogram(&pbf, 1).unwrap();
+            expected.sort_unstable();
+            assert_eq!(histogram.cells, expected);
+            let every_other = PreparedIndex::build(&bytes[..], None, Some(2)).unwrap();
+            let mut expected = crate::changes::node_histogram(&pbf, 2).unwrap();
+            expected.sort_unstable();
+            assert_eq!(every_other.histogram().unwrap().cells, expected);
+
+            let path = PreparedIndex::default_path(&pbf);
+            prepared.write(&path).unwrap();
+            let read = PreparedIndex::read(&path, &pbf).unwrap();
+            assert_eq!(read.index().data_blobs(), scanned.data_blobs());
+            assert_eq!(read.facts(), prepared.facts());
+            assert_eq!(read.histogram(), prepared.histogram());
+            assert_eq!(read.summary().method, summary.method);
+
+            // Every node blob reaching an id is found, and no other.
+            let ids: Vec<i64> = vec![3];
+            let found: Vec<usize> = read
+                .blobs_with_ids(ObjectKind::Node, &ids)
+                .map(|location| location.index)
+                .collect();
+            assert_eq!(found.len(), 1);
+            for (location, facts) in read.index().data_blobs().iter().zip(read.facts()) {
+                let reaches = facts
+                    .ids(ObjectKind::Node)
+                    .is_some_and(|(first, last)| ids.iter().any(|id| (first..=last).contains(id)));
+                assert_eq!(found.contains(&location.index), reaches);
+            }
+
+            // A changed file is refused.
+            let mut changed = bytes.clone();
+            let last = changed.len() - 1;
+            changed[last] ^= 1;
+            std::fs::write(&pbf, &changed).unwrap();
+            assert!(PreparedIndex::read(&path, &pbf).is_err());
+        }
+    }
+}

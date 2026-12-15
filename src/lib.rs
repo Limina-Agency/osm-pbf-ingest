@@ -94,6 +94,7 @@ mod binary_layout;
 pub mod blob_index;
 pub mod changes;
 pub mod extract;
+pub mod index_file;
 mod locate;
 mod model;
 pub mod node_store;
@@ -109,6 +110,8 @@ mod pipeline;
 mod profile;
 mod progress;
 pub mod relation_index;
+#[doc(hidden)]
+pub mod stage_bench;
 mod tags;
 #[cfg(test)]
 mod test_pbf;

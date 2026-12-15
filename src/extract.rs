@@ -398,6 +398,7 @@ fn kinds_in(block: &Block<'_>) -> [bool; 3] {
                 kinds[2] |= !group.relations.is_empty();
             }
             Group::Ways(_) => kinds[1] = true,
+            Group::Dense(dense) => kinds[0] |= dense.has_ids(),
         }
     }
     kinds
@@ -439,6 +440,7 @@ fn each_way<'s>(
                     visit(way.id, &node_ids, &pairs)?;
                 }
             }
+            Group::Dense(_) => {}
         }
     }
     Ok(())

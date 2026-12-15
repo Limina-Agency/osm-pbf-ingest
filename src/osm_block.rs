@@ -57,14 +57,16 @@ pub(crate) struct Block<'a> {
 /// A buffa view decodes every packed field of every object into its own
 /// `Vec` up front: for a block of ways, that takes longer than inflating it.
 /// Pass 2 reads each way once, mostly to drop it, so it reads the ways'
-/// fields straight from the wire when it uses them. (Dense nodes gain
-/// nothing from it: their few long arrays decode about as fast either way.)
+/// fields straight from the wire when it uses them. Dense nodes are read
+/// from the wire too: their ids and coordinates decoded as the walk comes to
+/// them, rather than into three vectors first, take a third of the time
+/// (`examples/bench_stages`, the frame and walk stages).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Decoding {
     /// Every group into a view: [`Block::groups`] holds them all.
     Views,
-    /// Groups of ways from the wire, when plainly encoded, as every PBF
-    /// writer does; the rest into views.
+    /// Groups of ways and of dense nodes from the wire, when plainly
+    /// encoded, as every PBF writer does; the rest into views.
     Wire,
     /// As [`Wire`](Self::Wire), leaving the way groups out: for a pass that
     /// wants no ways.
@@ -75,6 +77,7 @@ enum Slot<'a> {
     /// `view.primitivegroup[index]`.
     View(usize),
     Ways(Vec<PlainWay<'a>>),
+    Dense(PlainDense<'a>),
 }
 
 /// A group of a block, as [`Block::each_group`] hands it out.
@@ -83,6 +86,8 @@ pub(crate) enum Group<'b, 'a> {
     View(&'b PrimitiveGroupView<'a>),
     /// A group of plainly encoded ways, read from the wire.
     Ways(&'b [PlainWay<'a>]),
+    /// A group of plainly encoded dense nodes, read from the wire.
+    Dense(&'b PlainDense<'a>),
 }
 
 impl Group<'_, '_> {
@@ -91,6 +96,7 @@ impl Group<'_, '_> {
         match self {
             Self::View(group) => group.nodes.len() + group.dense.id.len(),
             Self::Ways(_) => 0,
+            Self::Dense(dense) => dense.count(),
         }
     }
 }
@@ -159,7 +165,9 @@ impl<'a> Block<'a> {
         let mut decoded = Vec::new();
         let mut slots = Vec::with_capacity(groups.len());
         for group in groups {
-            if let Some(ways) = PlainWay::group(group)? {
+            if let Some(dense) = PlainDense::group(group)? {
+                slots.push(Slot::Dense(dense));
+            } else if let Some(ways) = PlainWay::group(group)? {
                 if decoding != Decoding::WireWithoutWays {
                     slots.push(Slot::Ways(ways));
                 }
@@ -182,6 +190,7 @@ impl<'a> Block<'a> {
         self.slots.iter().map(|slot| match slot {
             Slot::View(index) => Group::View(&self.view.primitivegroup[*index]),
             Slot::Ways(ways) => Group::Ways(ways),
+            Slot::Dense(dense) => Group::Dense(dense),
         })
     }
 
@@ -470,6 +479,124 @@ impl<'a> PlainWay<'a> {
     }
 }
 
+/// A group of dense nodes, its packed lists still wire bytes, read as the
+/// walk comes to each node.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PlainDense<'a> {
+    id: &'a [u8],
+    lat: &'a [u8],
+    lon: &'a [u8],
+    keys_vals: &'a [u8],
+}
+
+impl<'a> PlainDense<'a> {
+    /// The dense nodes of `group` when it holds them and nothing else, each
+    /// list plainly encoded; `None` otherwise, for the caller to decode the
+    /// group's view. Their metadata (`denseinfo`) is skipped, as the view
+    /// skips it.
+    fn group(group: &'a [u8]) -> Result<Option<Self>, wire::Unusual> {
+        let mut dense = None;
+        let mut plain = true;
+        wire::for_each_field(group, |field, value| {
+            match (field, value) {
+                (2, Value::Bytes(bytes)) if plain && dense.is_none() => dense = Some(bytes),
+                _ => plain = false,
+            }
+            Ok(())
+        })?;
+        let Some(bytes) = dense.filter(|_| plain) else {
+            return Ok(None);
+        };
+        let mut nodes = Self {
+            id: &[],
+            lat: &[],
+            lon: &[],
+            keys_vals: &[],
+        };
+        let mut lists = PackedLists::default();
+        wire::for_each_field(bytes, |field, value| {
+            let slot = match field {
+                1 => &mut nodes.id,
+                8 => &mut nodes.lat,
+                9 => &mut nodes.lon,
+                10 => &mut nodes.keys_vals,
+                // `denseinfo` and fields the schema leaves out.
+                _ => return Ok(()),
+            };
+            lists.take(field, value, slot);
+            Ok(())
+        })?;
+        Ok(lists.plain.then_some(nodes))
+    }
+
+    /// Whether the group has any node ids, as `dense.id` is not empty.
+    pub(crate) fn has_ids(&self) -> bool {
+        !self.id.is_empty()
+    }
+
+    /// How many nodes the group holds: one id ends at each byte below 0x80.
+    fn count(&self) -> usize {
+        self.id.iter().filter(|&&byte| byte < 0x80).count()
+    }
+
+    /// [`for_each_node`] for these nodes: as many as the shortest of the
+    /// id, lat and lon lists, each with its `keys_vals` run, as the view's
+    /// walk reads them.
+    fn each<'s>(
+        &self,
+        block: &'s Block<'a>,
+        with_tags: bool,
+        pairs: &mut Vec<TagPair<'s>>,
+        mut visit: impl FnMut(NodeEntry, &[TagPair<'s>], Repeat) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let malformed = || "malformed packed varint in dense nodes".to_string();
+        let (mut at_id, mut at_lat, mut at_lon, mut at_tags) = (0usize, 0usize, 0usize, 0usize);
+        let (mut id, mut lat, mut lon) = (0i64, 0i64, 0i64);
+        let keys_vals = self.keys_vals;
+        // An `int32` keeps a varint's low 32 bits, as buffa does.
+        let next_tag = |at: &mut usize| -> Result<Option<i32>, String> {
+            if *at >= keys_vals.len() {
+                return Ok(None);
+            }
+            wire::varint(keys_vals, at)
+                .map(|value| Some(value as i32))
+                .ok_or_else(malformed)
+        };
+        while at_id < self.id.len() && at_lat < self.lat.len() && at_lon < self.lon.len() {
+            let delta_id = wire::varint(self.id, &mut at_id).ok_or_else(malformed)?;
+            let delta_lat = wire::varint(self.lat, &mut at_lat).ok_or_else(malformed)?;
+            let delta_lon = wire::varint(self.lon, &mut at_lon).ok_or_else(malformed)?;
+            id = id.wrapping_add(wire::zigzag(delta_id));
+            lat = lat.wrapping_add(wire::zigzag(delta_lat));
+            lon = lon.wrapping_add(wire::zigzag(delta_lon));
+            // Each node's tags are `key, value` string indexes ending in a 0;
+            // a truncated tail ends the walk where `osmpbfreader` ends it.
+            pairs.clear();
+            while let Some(key) = next_tag(&mut at_tags)? {
+                if key == 0 {
+                    break;
+                }
+                let Some(value) = next_tag(&mut at_tags)? else {
+                    break;
+                };
+                if with_tags {
+                    pairs.push((
+                        block.string(i64::from(key))?,
+                        block.string(i64::from(value))?,
+                    ));
+                }
+            }
+            let entry = NodeEntry {
+                id,
+                decimicro_lat: block.decimicro_lat(lat),
+                decimicro_lon: block.decimicro_lon(lon),
+            };
+            visit(entry, pairs, Repeat::LastWins)?;
+        }
+        Ok(())
+    }
+}
+
 /// One node of a group, simple or dense, with its tag pairs when the caller
 /// asked for them.
 pub(crate) struct NodeEntry {
@@ -495,6 +622,7 @@ pub(crate) fn for_each_node<'s, 'a>(
     let group = match group {
         Group::View(group) => group,
         Group::Ways(_) => return Ok(()),
+        Group::Dense(dense) => return dense.each(block, with_tags, pairs, visit),
     };
     for node in group.nodes.iter() {
         pairs.clear();
@@ -698,6 +826,7 @@ mod tests {
                     way.normalized(tags).expect("way node IDs")
                 })
                 .collect(),
+            Group::Dense(_) => Vec::new(),
         }
     }
 
@@ -710,8 +839,8 @@ mod tests {
             let groups = block.each_group().collect::<Vec<_>>();
             assert_eq!(groups.len(), expected.primitivegroup.len());
             if decoding == Decoding::Wire {
-                // The ways come from the wire.
-                assert!(matches!(groups[0], Group::View(_)));
+                // The dense nodes and the ways come from the wire.
+                assert!(matches!(groups[0], Group::Dense(_)));
                 assert!(matches!(groups[2], Group::Ways(_)));
                 assert!(matches!(groups[3], Group::View(_)));
             }
@@ -966,6 +1095,74 @@ mod tests {
         let groups = block.each_group().collect::<Vec<_>>();
         assert!(matches!(groups[2], Group::View(_)));
         check_groups(&block, &groups, &expected);
+    }
+
+    #[test]
+    fn dense_groups_encoded_otherwise_are_decoded_into_views() {
+        // The dense group with its id list split over two packed fields,
+        // which protobuf reads as one list.
+        let split_ids = |index: usize, group: &[u8]| {
+            if index != 0 {
+                return group.to_vec();
+            }
+            let dense = PrimitiveGroup::parse_from_bytes(group)
+                .expect("dense group")
+                .dense
+                .unwrap();
+            let mut bytes = Vec::new();
+            let half = dense.id.len() / 2;
+            for part in [&dense.id[..half], &dense.id[half..]] {
+                let mut packed = Vec::new();
+                for &delta in part {
+                    put_varint(&mut packed, ((delta << 1) ^ (delta >> 63)) as u64);
+                }
+                put_bytes(&mut bytes, 1, &packed);
+            }
+            for (field, list) in [(8, &dense.lat), (9, &dense.lon)] {
+                let mut packed = Vec::new();
+                for &delta in list.iter() {
+                    put_varint(&mut packed, ((delta << 1) ^ (delta >> 63)) as u64);
+                }
+                put_bytes(&mut bytes, field, &packed);
+            }
+            let mut packed = Vec::new();
+            for &value in &dense.keys_vals {
+                put_varint(&mut packed, value as u64);
+            }
+            put_bytes(&mut bytes, 10, &packed);
+            let mut out = Vec::new();
+            put_bytes(&mut out, 2, &bytes);
+            out
+        };
+        let (expected, bytes) = edited_block(split_ids);
+        let block = Block::decode_with(&bytes, Decoding::Wire).expect("decode");
+        let groups = block.each_group().collect::<Vec<_>>();
+        assert!(matches!(groups[0], Group::View(_)));
+        check_groups(&block, &groups, &expected);
+
+        // A varint that runs on inside the lat list: the walk fails.
+        let broken = |index: usize, group: &[u8]| {
+            if index != 0 {
+                return group.to_vec();
+            }
+            let mut bytes = Vec::new();
+            put_bytes(&mut bytes, 1, &[2, 2]);
+            let mut over_long = vec![0xff; 10];
+            over_long.push(0x01);
+            put_bytes(&mut bytes, 8, &over_long);
+            put_bytes(&mut bytes, 9, &[2, 2]);
+            let mut out = Vec::new();
+            put_bytes(&mut out, 2, &bytes);
+            out
+        };
+        let (_, bytes) = edited_block(broken);
+        // An over-long varint ending cleanly still reaches the walk.
+        let block = Block::decode_with(&bytes, Decoding::Wire).expect("decode");
+        let group = block.each_group().next().expect("dense group");
+        let mut pairs = Vec::new();
+        let walked = for_each_node(&block, group, false, &mut pairs, |_, _, _| Ok(()));
+        assert!(matches!(group, Group::Dense(_)));
+        assert!(walked.is_err());
     }
 
     #[test]
