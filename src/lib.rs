@@ -79,7 +79,7 @@
 //! | Module | What it holds |
 //! |---|---|
 //! | `pass1`, `pass2` | the two passes: options, entry points, per-block decoding |
-//! | `locate` | [`locate_nodes`]: the locations of a set of nodes, for a caller that read its ways first |
+//! | `locate` | [`locate_nodes`]: the locations of a set of nodes, for a caller that read its ways first; [`stream_node_locations`]: every node's location, block by block, for a caller that keeps its own |
 //! | `pipeline` | the reader, decode-worker and in-order collector threads both passes run |
 //! | `osm_block` | decoding a `PrimitiveBlock` and walking its nodes, ways and relations |
 //! | `wire` | reading protobuf fields from the wire, for the groups `osm_block` reads that way |
@@ -118,7 +118,8 @@ mod test_pbf;
 mod wire;
 
 pub use locate::{
-    LocateMetrics, LocateOptions, LocatedNodes, NodeLocations, NodeLocationsCursor, locate_nodes,
+    LocateMetrics, LocateOptions, LocatedNodes, NodeBlock, NodeLocations, NodeLocationsCursor,
+    locate_nodes, stream_node_locations,
 };
 pub use model::{
     NodeBatch, NormalizedNode, NormalizedRelation, NormalizedRelationMember, NormalizedWay,

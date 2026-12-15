@@ -14,6 +14,26 @@
   `SplitReport::input_bytes_released` gives the bytes freed, and the
   `split_shards` example takes `--consume-input`.
 
+- New `index_file::PreparedIndex` and `changes::split_pbf_with_index` reuse the
+  blob index and matching node histogram from `index_pbf`; `split_shards`
+  accepts `--index`. The two options, `--index` and `--consume-input`, are
+  separate modes.
+
+### Locating more nodes than fit in memory
+
+- New `stream_node_locations` reads the node blobs once and hands a callback
+  every node's location, one `NodeBlock` at a time in file order (sorted by
+  ID within the block, the first of a repeated ID kept), plus the tagged
+  nodes `LocateOptions::keep_nodes` accepts, and keeps none of them. A caller
+  whose wanted nodes are too many to hold as `locate_nodes` holds them (16
+  bytes each, plus their IDs) merges each block against its own record of
+  the IDs and stores the matches where it likes, instead of calling
+  `locate_nodes` once per slice of its IDs and decoding every node blob each
+  time. Wayfarer's continental partition, which located Europe's road nodes
+  in 8 such reads, reads the nodes once: on Poland in 4 slices, locating its
+  road nodes took 36.8 s with `locate_nodes` and 10.9 s with this, about the
+  time of one `locate_nodes` read.
+
 ## 0.8.0 (2026-12-10)
 
 ### Breaking
