@@ -395,6 +395,156 @@ where
     })
 }
 
+/// One block's nodes, handed out by [`stream_node_locations`].
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NodeBlock {
+    /// `(id, lat, lon)`, the location in 1e-7 degree units, for every node of
+    /// the block: sorted by ID without repeats, the first of an ID the block
+    /// repeats kept.
+    pub nodes: Vec<(i64, i32, i32)>,
+    /// The tagged nodes [`LocateOptions::keep_nodes`] accepted, in block
+    /// order; empty without that filter.
+    pub tagged_nodes: Vec<NormalizedNode>,
+}
+
+/// Reads the node blobs of `pbf_path` once and hands `on_block` every node's
+/// location, one block at a time in file order, keeping none of them: for a
+/// caller whose wanted nodes are too many to hold as [`locate_nodes`] holds
+/// them (16 bytes each, plus their IDs), such as a continent's road nodes.
+/// The caller merges each block against its own record of the IDs it wants
+/// and stores the matches where it likes, for instance in a file of its own.
+///
+/// [`LocateOptions::keep_nodes`] keeps tagged nodes as [`locate_nodes`]
+/// does, block by block in [`NodeBlock::tagged_nodes`]. On a file that
+/// repeats a node in different blocks, each block hands out its own copy: a
+/// caller keeping the first in file order finds what [`locate_nodes`] finds.
+///
+/// Returns the metrics of the read; `requested_nodes` and `located_nodes` are
+/// left at zero, since the caller does the matching. An error from
+/// `on_block` stops the read and is returned.
+///
+/// ```no_run
+/// use osm_pbf_ingest::{IngestBuildProfile, LocateOptions, stream_node_locations};
+/// use std::path::Path;
+///
+/// # fn main() -> Result<(), String> {
+/// // The southernmost of a few nodes, without holding every location.
+/// let wanted = [42i64, 43, 44];
+/// let mut southernmost: Option<(i64, i32)> = None;
+/// stream_node_locations(
+///     Path::new("monaco.osm.pbf"),
+///     IngestBuildProfile::DesktopFull,
+///     LocateOptions::new(),
+///     |block| {
+///         for &(id, lat, _lon) in &block.nodes {
+///             if wanted.binary_search(&id).is_ok() && southernmost.is_none_or(|(_, s)| lat < s) {
+///                 southernmost = Some((id, lat));
+///             }
+///         }
+///         Ok(())
+///     },
+///     |_progress| {},
+///     || false,
+/// )?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn stream_node_locations<B, F, C>(
+    pbf_path: &Path,
+    build_profile: IngestBuildProfile,
+    options: LocateOptions,
+    mut on_block: B,
+    mut on_progress: F,
+    should_cancel: C,
+) -> Result<LocateMetrics, String>
+where
+    B: FnMut(NodeBlock) -> Result<(), String>,
+    F: FnMut(SharedIngestProgress),
+    C: Fn() -> bool,
+{
+    let worker_threads = options
+        .worker_threads
+        .unwrap_or_else(|| build_profile.worker_threads());
+    validate_worker_count(worker_threads)?;
+    let started = Instant::now();
+    let blob_index = scan_blob_index(pbf_path)?;
+    let wanted_blobs: Vec<_> = blob_index
+        .blobs_containing(ObjectKind::Node)
+        .copied()
+        .collect();
+    info!(
+        pbf_path = %pbf_path.display(),
+        node_blobs = wanted_blobs.len(),
+        "Streaming node locations"
+    );
+    let keep_node = options.keep_node.map(TagFilter::Borrowed);
+    let read_set_len = wanted_blobs.len();
+    let (mut blocks, mut scanned, mut decode_us, mut last_reported) = (0usize, 0usize, 0u64, 0);
+    let mut report = |blocks: usize, scanned: usize| {
+        on_progress(SharedIngestProgress {
+            stage: IngestStage::IngestNodeLocations,
+            batches_read: blocks,
+            objects_read: scanned,
+            message: format!("Read {scanned} node locations"),
+            fraction: Some(read_fraction(blocks, read_set_len)),
+        });
+    };
+    let stats = pipeline::run(
+        pbf_path,
+        BlobSource::Only(wanted_blobs),
+        PipelineConfig {
+            worker_threads,
+            queue_capacity: build_profile.queue_capacity(),
+        },
+        move |block, inflated| {
+            let decode_started = Instant::now();
+            let records = decode_records(&block, inflated, keep_node)?;
+            Ok((records, decode_started.elapsed().as_micros() as u64))
+        },
+        &should_cancel,
+        |(records, block_decode_us): (Records, u64)| {
+            scanned += records.node_count;
+            decode_us += block_decode_us;
+            blocks += 1;
+            on_block(NodeBlock {
+                nodes: records.nodes,
+                tagged_nodes: records.tagged_nodes,
+            })?;
+            if reports_progress(blocks) {
+                report(blocks, scanned);
+                last_reported = blocks;
+            }
+            Ok(())
+        },
+    )?;
+    if should_cancel() {
+        return Err(INGEST_CANCELLED.to_string());
+    }
+    if last_reported != blocks {
+        report(blocks, scanned);
+    }
+    let metrics = LocateMetrics {
+        raw_block_read_ms: stats.raw_block_read_ms,
+        decode_ms: decode_us / 1_000,
+        blocks_read: stats.blocks_read,
+        scanned_node_objects: scanned,
+        requested_nodes: 0,
+        located_nodes: 0,
+        wall_ms: started.elapsed().as_millis() as u64,
+    };
+    info!(
+        stage = IngestStage::IngestNodeLocations.as_str(),
+        raw_block_read_ms = metrics.raw_block_read_ms,
+        decode_ms = metrics.decode_ms,
+        blocks_read = metrics.blocks_read,
+        scanned_node_objects = metrics.scanned_node_objects,
+        wall_ms = metrics.wall_ms,
+        "Streamed node locations"
+    );
+    Ok(metrics)
+}
+
 /// What a decode worker makes of one block.
 #[derive(Debug, Default)]
 struct Chunk {
@@ -413,8 +563,35 @@ fn decode_block(
     keep_node: Option<TagFilter>,
 ) -> Result<Chunk, String> {
     let decode_started = Instant::now();
+    let records = decode_records(block, inflated, keep_node)?;
+    let mut chunk = Chunk {
+        tagged_nodes: records.tagged_nodes,
+        node_count: records.node_count,
+        ..Chunk::default()
+    };
+    merge_matches(ids, &records.nodes, &mut chunk.matches);
+    chunk.decode_us = decode_started.elapsed().as_micros() as u64;
+    Ok(chunk)
+}
+
+/// One block's nodes, as [`decode_records`] reads them.
+struct Records {
+    /// `(id, lat, lon)`, sorted by ID without repeats.
+    nodes: Vec<(i64, i32, i32)>,
+    tagged_nodes: Vec<NormalizedNode>,
+    /// Nodes in the block, repeats included.
+    node_count: usize,
+}
+
+/// The nodes of a block, sorted by ID with the first of a repeated ID kept,
+/// and the tagged nodes `keep_node` accepts, in block order.
+fn decode_records(
+    block: &RawBlock,
+    inflated: &mut Vec<u8>,
+    keep_node: Option<TagFilter>,
+) -> Result<Records, String> {
     let decoded = block.decode_with(inflated, Decoding::WireWithoutWays)?;
-    let mut chunk = Chunk::default();
+    let mut tagged_nodes = Vec::new();
     let mut records: Vec<(i64, i32, i32)> = Vec::new();
     let mut pairs: Vec<TagPair<'_>> = Vec::new();
     for group in decoded.each_group() {
@@ -430,7 +607,7 @@ fn decode_block(
                     && !pairs.is_empty()
                     && let Some(tags) = keep_node.keep(pairs, repeat)
                 {
-                    chunk.tagged_nodes.push(NormalizedNode::from_decimicro(
+                    tagged_nodes.push(NormalizedNode::from_decimicro(
                         node.id,
                         node.decimicro_lat,
                         node.decimicro_lon,
@@ -441,16 +618,18 @@ fn decode_block(
             },
         )?;
     }
-    chunk.node_count = records.len();
+    let node_count = records.len();
     // Sorted files list a block's nodes by increasing ID. Otherwise they are
     // sorted here, keeping the first of a repeated ID (the sort is stable).
     if !records.windows(2).all(|pair| pair[0].0 < pair[1].0) {
         records.sort_by_key(|record| record.0);
         records.dedup_by_key(|record| record.0);
     }
-    merge_matches(ids, &records, &mut chunk.matches);
-    chunk.decode_us = decode_started.elapsed().as_micros() as u64;
-    Ok(chunk)
+    Ok(Records {
+        nodes: records,
+        tagged_nodes,
+        node_count,
+    })
 }
 
 /// Appends `(position in ids, lat, lon)` for each record whose ID is in
@@ -649,6 +828,164 @@ mod tests {
             assert_eq!(locations.get(3), None);
             assert_eq!(locations.located_count(), 4);
         }
+    }
+
+    /// Every block's nodes in file order, as [`stream_node_locations`]
+    /// hands them out.
+    fn stream(path: &Path, options: LocateOptions) -> (Vec<NodeBlock>, LocateMetrics) {
+        let mut blocks = Vec::new();
+        let metrics = stream_node_locations(
+            path,
+            IngestBuildProfile::DesktopFull,
+            options,
+            |block| {
+                blocks.push(block);
+                Ok(())
+            },
+            |_progress| {},
+            || false,
+        )
+        .expect("stream node locations");
+        (blocks, metrics)
+    }
+
+    /// The first location of each node in file order, from streamed blocks.
+    fn first_locations(blocks: &[NodeBlock]) -> std::collections::BTreeMap<i64, (i32, i32)> {
+        let mut first = std::collections::BTreeMap::new();
+        for block in blocks {
+            assert!(block.nodes.windows(2).all(|pair| pair[0].0 < pair[1].0));
+            for &(id, lat, lon) in &block.nodes {
+                first.entry(id).or_insert((lat, lon));
+            }
+        }
+        first
+    }
+
+    #[test]
+    fn streamed_locations_and_tagged_nodes_match_locate_nodes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_fixture(dir.path(), &sorted_fixture());
+        let keep = |tags: &TagsRef<'_>| tags.contains_key("amenity");
+        let located = locate(
+            &path,
+            vec![1, 2, 3, 4],
+            LocateOptions::new().worker_threads(2).keep_nodes(keep),
+        );
+        let (blocks, metrics) = stream(
+            &path,
+            LocateOptions::new().worker_threads(2).keep_nodes(keep),
+        );
+        let first = first_locations(&blocks);
+        assert_eq!(first.len(), 4);
+        for (&id, &location) in &first {
+            assert_eq!(
+                Some(location),
+                located.locations.get_decimicro(id),
+                "node {id}"
+            );
+        }
+        let tagged = |nodes: &mut dyn Iterator<Item = &NormalizedNode>| {
+            nodes
+                .map(|node| (node.node_id, node.lat, node.lng, node.tags.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            tagged(&mut blocks.iter().flat_map(|block| &block.tagged_nodes)),
+            tagged(&mut located.tagged_nodes.iter())
+        );
+        assert!(!located.tagged_nodes.is_empty());
+        assert_eq!(metrics.scanned_node_objects, 4);
+        assert_eq!(metrics.blocks_read, blocks.len());
+        assert_eq!((metrics.requested_nodes, metrics.located_nodes), (0, 0));
+        let (untagged, _) = stream(&path, LocateOptions::new());
+        assert!(untagged.iter().all(|block| block.tagged_nodes.is_empty()));
+    }
+
+    #[test]
+    fn streamed_blocks_of_an_unsorted_file_come_in_file_order() {
+        let node = |id, lat, lng| TestNode {
+            id,
+            lat,
+            lng,
+            tags: &[],
+        };
+        let blocks = [
+            node_block(&[node(10, 50.0, 19.0), node(11, 50.1, 19.1)]),
+            node_block(&[
+                node(13, 50.3, 19.3),
+                node(12, 50.2, 19.2),
+                node(13, 1.0, 1.0),
+            ]),
+            node_block(&[node(1, 49.0, 18.0), node(2, 49.1, 18.1)]),
+            node_block(&[node(20, 51.0, 20.0), node(13, 2.0, 2.0)]),
+        ];
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_fixture(dir.path(), &pbf_file(false, &blocks));
+        let ids = vec![1, 2, 10, 11, 12, 13, 20];
+        let located = locate(&path, ids.clone(), LocateOptions::new());
+        for workers in [1, 3] {
+            let (streamed, metrics) = stream(&path, LocateOptions::new().worker_threads(workers));
+            let block_ids: Vec<Vec<i64>> = streamed
+                .iter()
+                .map(|block| block.nodes.iter().map(|node| node.0).collect())
+                .collect();
+            assert_eq!(
+                block_ids,
+                [vec![10, 11], vec![12, 13], vec![1, 2], vec![13, 20]]
+            );
+            let first = first_locations(&streamed);
+            for &id in &ids {
+                assert_eq!(first.get(&id).copied(), located.locations.get_decimicro(id));
+            }
+            assert_eq!(metrics.scanned_node_objects, 9);
+        }
+    }
+
+    #[test]
+    fn a_streaming_sink_error_or_cancel_stops_the_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = write_fixture(dir.path(), &sorted_fixture());
+        let error = stream_node_locations(
+            &path,
+            IngestBuildProfile::DesktopFull,
+            LocateOptions::new(),
+            |_block| Err("full".to_string()),
+            |_progress| {},
+            || false,
+        );
+        assert_eq!(error.unwrap_err(), "full");
+        let cancelled = stream_node_locations(
+            &path,
+            IngestBuildProfile::DesktopFull,
+            LocateOptions::new(),
+            |_block| Ok(()),
+            |_progress| {},
+            || true,
+        );
+        assert_eq!(cancelled.unwrap_err(), INGEST_CANCELLED);
+        let zero = stream_node_locations(
+            &path,
+            IngestBuildProfile::DesktopFull,
+            LocateOptions::new().worker_threads(0),
+            |_block| Ok(()),
+            |_progress| {},
+            || false,
+        );
+        assert!(zero.unwrap_err().contains("worker count"));
+        let mut reports = Vec::new();
+        stream_node_locations(
+            &path,
+            IngestBuildProfile::DesktopFull,
+            LocateOptions::new(),
+            |_block| Ok(()),
+            |progress| reports.push(progress),
+            || false,
+        )
+        .expect("stream node locations");
+        let last = reports.last().expect("a final report");
+        assert_eq!(last.stage, IngestStage::IngestNodeLocations);
+        assert_eq!(last.fraction, Some(1.0));
+        assert_eq!(last.message, "Read 4 node locations");
     }
 
     #[test]

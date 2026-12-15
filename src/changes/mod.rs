@@ -59,8 +59,8 @@ mod area;
 pub(crate) mod base;
 mod merge;
 mod osc;
-mod split;
-mod split_encode;
+pub(crate) mod split;
+pub(crate) mod split_encode;
 
 pub use apply::{ApplyOptions, ApplyReport, apply_changes};
 pub use area::{
@@ -70,7 +70,7 @@ pub use base::BaseIndex;
 pub use merge::{MergeOptions, MergeReport, merge_files, merge_files_with_progress};
 pub use split::{
     KdNode, MAX_SHARDS, ShardLayout, ShardReport, SplitCompression, SplitLayout, SplitOptions,
-    SplitReport, node_histogram, split_pbf, split_pbf_consuming,
+    SplitReport, node_histogram, split_pbf, split_pbf_consuming, split_pbf_with_index,
 };
 
 use crate::RelationMemberType;

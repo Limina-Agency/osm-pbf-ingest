@@ -71,7 +71,7 @@ fn put_packed(buf: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
 /// Puts `pairs` into `out` as [`Tags`](crate::Tags) would hold them: sorted
 /// by key, a repeated key keeping its first value, or its last for
 /// [`Repeat::LastWins`].
-pub(super) fn normalize_tags<'s>(
+pub(crate) fn normalize_tags<'s>(
     pairs: &[(&'s str, &'s str)],
     repeat: Repeat,
     out: &mut Vec<(&'s str, &'s str)>,
@@ -114,12 +114,16 @@ struct Recent {
 const RECENT_BITS: u32 = 8;
 
 impl<'s> Strings<'s> {
-    fn new() -> Self {
+    fn with(encoded: Vec<u8>, mut recent: Vec<Recent>) -> Self {
+        // A pooled table's slots are marked empty again: generations count
+        // from 1 in each encoder.
+        recent.clear();
+        recent.resize(1 << RECENT_BITS, Recent::default());
         let mut strings = Self {
             lookup: FxHashMap::default(),
-            encoded: Vec::new(),
+            encoded,
             count: 0,
-            recent: vec![Recent::default(); 1 << RECENT_BITS],
+            recent,
             generation: 0,
         };
         strings.clear();
@@ -171,7 +175,7 @@ impl<'s> Strings<'s> {
 
 /// What a [`ShardEncoder`] holds: every block of one shard holds one kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+pub(crate) enum Kind {
     Nodes,
     Ways,
     Relations,
@@ -179,7 +183,7 @@ pub(super) enum Kind {
 
 /// One relation member, its role borrowed from the input block.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Member<'s> {
+pub(crate) struct Member<'s> {
     pub member_type: RelationMemberType,
     pub id: i64,
     pub role: &'s str,
@@ -187,13 +191,13 @@ pub(super) struct Member<'s> {
 
 /// Deflates block payloads and frames them as `OSMData` blobs, reusing one
 /// zlib state from block to block.
-pub(super) struct Framer {
+pub(crate) struct Framer {
     compression: SplitCompression,
     encoder: Option<ZlibEncoder<Vec<u8>>>,
 }
 
 impl Framer {
-    pub(super) fn new(compression: SplitCompression) -> Self {
+    pub(crate) fn new(compression: SplitCompression) -> Self {
         Self {
             compression,
             encoder: None,
@@ -201,7 +205,7 @@ impl Framer {
     }
 
     /// The frame of one block: what `split::frame` made of it.
-    pub(super) fn frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn frame(&mut self, payload: &[u8]) -> Result<Vec<u8>, String> {
         let raw_size = i32::try_from(payload.len()).map_err(|_| "block too large".to_string())?;
         // Blob: the data field (1 raw, 3 zlib), then raw_size (2), in the
         // order buffa writes them.
@@ -243,10 +247,33 @@ impl Framer {
     }
 }
 
+/// The buffers of a [`ShardEncoder`], which hold no borrowed strings and
+/// outlive it: a window makes one encoder per shard, and each of its
+/// buffers grows to a block's worth, so making them afresh in every window
+/// was most of what the splitter allocated (and what the allocator kept
+/// around: Germany's peak memory was half that).
+#[derive(Default)]
+struct Buffers {
+    lists: [Vec<u8>; 10],
+    encoded: Vec<u8>,
+    recent: Vec<Recent>,
+}
+
+/// The most [`Buffers`] a thread keeps: one per shard of a window, and the
+/// relations file's.
+const POOLED: usize = 65;
+
+/// The largest buffer the pool keeps, in bytes.
+const POOLED_CAPACITY: usize = 64 << 10;
+
+thread_local! {
+    static POOL: std::cell::RefCell<Vec<Buffers>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Builds one shard's blocks of one kind, a block at a time, and frames
 /// each block as it fills: the frames `split::frames` made of the same
 /// objects.
-pub(super) struct ShardEncoder<'s> {
+pub(crate) struct ShardEncoder<'s> {
     kind: Kind,
     strings: Strings<'s>,
     count: usize,
@@ -268,29 +295,50 @@ pub(super) struct ShardEncoder<'s> {
 }
 
 impl<'s> ShardEncoder<'s> {
-    pub(super) fn new(kind: Kind) -> Self {
+    /// An encoder, with buffers this thread's last encoders left behind.
+    pub(crate) fn new(kind: Kind) -> Self {
+        let buffers = POOL
+            .with(|pool| pool.borrow_mut().pop())
+            .unwrap_or_default();
+        let [
+            ids,
+            lats,
+            lons,
+            keys_vals,
+            body,
+            message,
+            keys,
+            vals,
+            roles,
+            payload,
+        ] = buffers.lists.map(|mut list| {
+            list.clear();
+            list
+        });
+        let mut encoded = buffers.encoded;
+        encoded.clear();
         Self {
             kind,
-            strings: Strings::new(),
+            strings: Strings::with(encoded, buffers.recent),
             count: 0,
-            ids: Vec::new(),
-            lats: Vec::new(),
-            lons: Vec::new(),
-            keys_vals: Vec::new(),
+            ids,
+            lats,
+            lons,
+            keys_vals,
             last: (0, 0, 0),
-            body: Vec::new(),
-            message: Vec::new(),
-            keys: Vec::new(),
-            vals: Vec::new(),
-            roles: Vec::new(),
-            payload: Vec::new(),
+            body,
+            message,
+            keys,
+            vals,
+            roles,
+            payload,
             frames: Vec::new(),
             written: 0,
         }
     }
 
     /// A node, its `tags` already normalized.
-    pub(super) fn node(
+    pub(crate) fn node(
         &mut self,
         framer: &mut Framer,
         id: i64,
@@ -329,7 +377,7 @@ impl<'s> ShardEncoder<'s> {
 
     /// A way, its `tags` already normalized and its node refs already
     /// encoded by [`encode_refs`].
-    pub(super) fn way(
+    pub(crate) fn way(
         &mut self,
         framer: &mut Framer,
         id: i64,
@@ -350,7 +398,7 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// A relation, its `tags` already normalized.
-    pub(super) fn relation(
+    pub(crate) fn relation(
         &mut self,
         framer: &mut Framer,
         id: i64,
@@ -400,7 +448,7 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// Frames the block so far, if it holds anything.
-    pub(super) fn flush(&mut self, framer: &mut Framer) -> Result<(), String> {
+    pub(crate) fn flush(&mut self, framer: &mut Framer) -> Result<(), String> {
         if self.count == 0 {
             return Ok(());
         }
@@ -441,14 +489,53 @@ impl<'s> ShardEncoder<'s> {
     }
 
     /// The frames so far, the last block flushed.
-    pub(super) fn finish(&mut self, framer: &mut Framer) -> Result<Vec<Vec<u8>>, String> {
+    pub(crate) fn finish(&mut self, framer: &mut Framer) -> Result<Vec<Vec<u8>>, String> {
         self.flush(framer)?;
         Ok(std::mem::take(&mut self.frames))
     }
 }
 
+impl Drop for ShardEncoder<'_> {
+    /// Leaves the buffers to this thread's next encoders.
+    fn drop(&mut self) {
+        use std::mem::take;
+        let buffers = Buffers {
+            lists: [
+                take(&mut self.ids),
+                take(&mut self.lats),
+                take(&mut self.lons),
+                take(&mut self.keys_vals),
+                take(&mut self.body),
+                take(&mut self.message),
+                take(&mut self.keys),
+                take(&mut self.vals),
+                take(&mut self.roles),
+                take(&mut self.payload),
+            ],
+            encoded: take(&mut self.strings.encoded),
+            recent: take(&mut self.strings.recent),
+        };
+        // A buffer that grew past the usual size of a shard's share of a
+        // window is let go: kept, every pooled buffer would in time grow to
+        // the largest share any window had.
+        let mut buffers = buffers;
+        for list in buffers.lists.iter_mut().chain([&mut buffers.encoded]) {
+            if list.capacity() > POOLED_CAPACITY {
+                *list = Vec::new();
+            }
+        }
+        // A thread that is exiting has no pool left to fill.
+        let _ = POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < POOLED {
+                pool.push(buffers);
+            }
+        });
+    }
+}
+
 /// A way's node refs as the packed `refs` list: deltas, zigzag-encoded.
-pub(super) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
+pub(crate) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
     out.clear();
     let mut previous = 0i64;
     for &id in node_ids {
@@ -457,10 +544,47 @@ pub(super) fn encode_refs(node_ids: &[i64], out: &mut Vec<u8>) {
     }
 }
 
+/// [`read_block`] into `out`, a buffer kept from block to block: returns
+/// the block's length, its bytes being `out[..length]`. A buffer that
+/// already holds that many bytes is inflated into as it is, not cleared
+/// first, so the bytes past the block are left over from earlier ones.
+pub(crate) fn read_block_into(
+    map: &[u8],
+    location: &BlobLocation,
+    inflater: &mut flate2::Decompress,
+    out: &mut Vec<u8>,
+) -> Result<usize, String> {
+    let payload = super::base::payload(map, location)?;
+    let blob = BlobView::decode_view(payload)
+        .map_err(|error| format!("blob {}: {error}", location.index))?;
+    if let Some(BlobDataView::ZlibData(data)) = blob.data {
+        let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+        if expected > 0 && expected <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize {
+            if out.len() < expected {
+                out.resize(expected, 0);
+            }
+            let wrote = DEFLATE
+                .with(|deflate| {
+                    deflate
+                        .borrow_mut()
+                        .zlib_decompress(data, &mut out[..expected])
+                })
+                .ok();
+            if wrote == Some(expected) {
+                return Ok(expected);
+            }
+        }
+    }
+    let block = read_block(map, location, inflater)?;
+    let len = block.len();
+    *out = block;
+    Ok(len)
+}
+
 /// One blob's `PrimitiveBlock` bytes, inflated when compressed: what
 /// `base::read_block` returns, without copying the compressed bytes first
 /// and inflating straight into a buffer of the declared size.
-pub(super) fn read_block(
+pub(crate) fn read_block(
     map: &[u8],
     location: &BlobLocation,
     inflater: &mut flate2::Decompress,
@@ -527,7 +651,7 @@ fn inflate_declared(data: &[u8], expected: usize) -> Option<Vec<u8>> {
 }
 
 /// A blob's block, or word that it holds only ways.
-pub(super) enum Peeked {
+pub(crate) enum Peeked {
     OnlyWays,
     Block(Vec<u8>),
 }
@@ -538,7 +662,7 @@ pub(super) enum Peeked {
 /// the declared end of the block and starts with a way. The format puts one
 /// type of object in a group, so the rest of it can only be ways. Any other
 /// block is inflated to the end and returned.
-pub(super) fn read_block_unless_only_ways(
+pub(crate) fn read_block_unless_only_ways(
     map: &[u8],
     location: &BlobLocation,
     inflater: &mut flate2::Decompress,

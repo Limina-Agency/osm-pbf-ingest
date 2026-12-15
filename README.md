@@ -185,6 +185,15 @@ merges its block's nodes against the sorted IDs, so no lookup is random and
 nothing goes to disk; the file need not be sorted. `NodeLocations::get` and
 `cursor` answer as the node store's would for the same file.
 
+When the nodes wanted don't fit in memory that way (a continent's road nodes
+run to hundreds of millions), `stream_node_locations` reads the node blobs
+once and hands a callback every node's location a block at a time, in file
+order and sorted by ID within the block, with the tagged nodes
+`LocateOptions::keep_nodes` accepts. It keeps nothing: the caller merges each
+block against its own record of the IDs, which can be far more compact than
+a list of them, and stores the matches where it likes, such as a file the
+system can page out.
+
 ## Filtering by tags
 
 `PrepareOptions::keep_nodes` (pass 1) and `Pass2Options::keep_ways` (pass 2)

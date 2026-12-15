@@ -464,6 +464,7 @@ fn decode_block(
                 }
                 continue;
             }
+            Group::Dense(_) => continue,
             Group::View(group) => group,
         };
         for way in group.ways.iter() {
