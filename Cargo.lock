@@ -416,6 +416,7 @@ dependencies = [
  "compact_str",
  "crossbeam-channel",
  "flate2",
+ "libc",
  "libdeflater",
  "memmap2",
  "mimalloc",

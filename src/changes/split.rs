@@ -372,6 +372,8 @@ pub struct SplitOptions {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SplitReport {
     pub input_bytes: u64,
+    /// Input bytes turned into holes by [`split_pbf_consuming`].
+    pub input_bytes_released: u64,
     pub output_bytes: u64,
     pub passes: Vec<(String, f64)>,
     pub node_runs: usize,
@@ -1225,6 +1227,181 @@ impl Input<'_> {
     }
 }
 
+/// Gives the input's disk back behind the last pass that reads each blob,
+/// for [`split_pbf_consuming`]: the blob's bytes become a hole in the file
+/// (`fallocate(FALLOC_FL_PUNCH_HOLE)`), so the shards are written into the
+/// room the input frees rather than beside a whole copy of it (Europe:
+/// 33 GiB of input next to 36 GiB of shards).
+///
+/// A blob's bytes run from the end of the data blob before it (its length
+/// prefix and `BlobHeader` included) to the end of its payload. Consecutive
+/// freed blobs are joined, and only whole MiB are punched until the run is
+/// broken or the pass ends, so a file-system block is never left half freed
+/// at a window's edge. A thread of its own punches, so the writer never
+/// waits on the file system's freeing (Germany: 3 to 5 s of 90 when the
+/// writer punched).
+struct Consume<'i> {
+    /// Takes the ranges to punch; `None` when the input is kept.
+    punch: Option<crossbeam_channel::Sender<(u64, u64)>>,
+    /// The punching thread; returns the bytes it punched.
+    thread: Option<std::thread::JoinHandle<u64>>,
+    /// Every data blob of the input, by [`BlobLocation::index`].
+    blobs: &'i [BlobLocation],
+    /// Blobs a later pass still reads, by index.
+    kept: Vec<bool>,
+    /// Freed bytes not yet sent to be punched.
+    pending: Option<(u64, u64)>,
+}
+
+/// [`Consume`] punches whole multiples of this, until a run of freed blobs ends.
+const CONSUME_ALIGN: u64 = 1 << 20;
+
+impl<'i> Consume<'i> {
+    /// Punches into `file` if given, else keeps the input.
+    fn new(file: Option<File>, blobs: &'i [BlobLocation]) -> Result<Self, String> {
+        let mut consume = Self {
+            punch: None,
+            thread: None,
+            blobs,
+            kept: vec![false; blobs.len()],
+            pending: None,
+        };
+        let Some(file) = file else {
+            return Ok(consume);
+        };
+        let (punch, ranges) = crossbeam_channel::unbounded::<(u64, u64)>();
+        let thread = std::thread::Builder::new()
+            .name("split-consume".into())
+            .spawn(move || {
+                let mut released = 0u64;
+                let mut failed = false;
+                for (start, end) in ranges {
+                    if failed {
+                        continue;
+                    }
+                    match punch_hole(&file, start, end - start) {
+                        Ok(()) => released += end - start,
+                        Err(error) => {
+                            tracing::warn!("split: the input's disk is not given back: {error}");
+                            failed = true;
+                        }
+                    }
+                }
+                released
+            })
+            .map_err(|error| error.to_string())?;
+        consume.punch = Some(punch);
+        consume.thread = Some(thread);
+        Ok(consume)
+    }
+
+    /// Starts a pass that is the last to read its blobs, but for those in
+    /// `later`.
+    fn keep(&mut self, later: &[&[BlobLocation]]) {
+        self.kept.iter_mut().for_each(|kept| *kept = false);
+        for location in later.iter().flat_map(|blobs| blobs.iter()) {
+            if let Some(kept) = self.kept.get_mut(location.index) {
+                *kept = true;
+            }
+        }
+    }
+
+    /// Frees a window the pass is done with.
+    fn window(&mut self, window: &[BlobLocation]) {
+        if self.punch.is_none() {
+            return;
+        }
+        for location in window {
+            let index = location.index;
+            // Only a blob of this input, found where the index has it.
+            if self.blobs.get(index) != Some(location) || self.kept[index] {
+                continue;
+            }
+            let end = location.payload_offset + u64::from(location.payload_len);
+            let start = match index.checked_sub(1).map(|before| &self.blobs[before]) {
+                Some(before) => before.payload_offset + u64::from(before.payload_len),
+                None => location.payload_offset,
+            };
+            match &mut self.pending {
+                Some((_, pending_end)) if *pending_end == start => *pending_end = end,
+                _ => {
+                    self.flush();
+                    self.pending = Some((start, end));
+                }
+            }
+        }
+        // Whole MiB now; the rest waits for the blobs after it.
+        if let Some((start, end)) = self.pending {
+            let cut = end & !(CONSUME_ALIGN - 1);
+            if cut > start {
+                self.send(start, cut);
+                self.pending = (cut < end).then_some((cut, end));
+            }
+        }
+    }
+
+    /// Punches what is pending, whole or not.
+    fn flush(&mut self) {
+        if let Some((start, end)) = self.pending.take() {
+            self.send(start, end);
+        }
+    }
+
+    fn send(&self, start: u64, end: u64) {
+        if let Some(punch) = &self.punch {
+            let _ = punch.send((start, end));
+        }
+    }
+
+    /// Punches what is pending and waits for the thread; the bytes punched.
+    fn finish(mut self) -> u64 {
+        self.flush();
+        self.punch = None;
+        self.thread
+            .take()
+            .map_or(0, |thread| thread.join().unwrap_or(0))
+    }
+}
+
+impl Drop for Consume<'_> {
+    fn drop(&mut self) {
+        self.punch = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let too_far = || std::io::Error::other("offset past i64");
+    let offset = libc::off_t::try_from(offset).map_err(|_| too_far())?;
+    let len = libc::off_t::try_from(len).map_err(|_| too_far())?;
+    // SAFETY: a plain system call on a descriptor this function borrows.
+    let result = unsafe {
+        libc::fallocate(
+            file.as_raw_fd(),
+            libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+            offset,
+            len,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn punch_hole(_: &File, _: u64, _: u64) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "punching holes is only done on Linux",
+    ))
+}
+
 fn inflate_window(map: &[u8], window: &[BlobLocation]) -> Result<Vec<Vec<u8>>, String> {
     let mut inflater = flate2::Decompress::new(true);
     window
@@ -1381,6 +1558,36 @@ pub fn split_pbf(
     input: &Path,
     dir: &Path,
     options: &SplitOptions,
+    progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    split(input, dir, options, false, progress)
+}
+
+/// [`split_pbf`], giving the input's disk back as it goes: each blob's bytes
+/// become a hole in `input` once the last pass that reads the blob is done
+/// with it, so the shards take the room the input leaves rather than sitting
+/// beside a whole copy of it. The shards are the same bytes [`split_pbf`]
+/// writes.
+///
+/// **The input is destroyed**, also when the split fails: its length stays,
+/// but past the header it reads as zeros. It must be writable. Only Linux
+/// punches holes, and only on file systems that can (ext4, XFS, Btrfs,
+/// tmpfs); elsewhere this is [`split_pbf`] with the input left whole.
+/// [`SplitReport::input_bytes_released`] says how much was given back.
+pub fn split_pbf_consuming(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    split(input, dir, options, !options.dry_run, progress)
+}
+
+fn split(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    consume: bool,
     mut progress: impl FnMut(&str),
 ) -> Result<SplitReport, String> {
     let shards = options.layout.shards();
@@ -1391,7 +1598,22 @@ pub fn split_pbf(
     let start = Instant::now();
     std::fs::create_dir_all(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let file = File::open(input).map_err(|error| format!("{}: {error}", input.display()))?;
-    // SAFETY: read only, for the duration of this call.
+    let punch_file = if consume {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(input)
+            .map_err(|error| {
+                format!(
+                    "{}: {error} (giving the input's disk back needs it writable)",
+                    input.display()
+                )
+            })?;
+        Some(file)
+    } else {
+        None
+    };
+    // SAFETY: read only, for the duration of this call. A consuming split
+    // only punches out blobs no pass reads again.
     let map =
         unsafe { Mmap::map(&file) }.map_err(|error| format!("{}: {error}", input.display()))?;
     let stride = match &options.layout {
@@ -1416,6 +1638,7 @@ pub fn split_pbf(
         ));
     }
     let locator = &layout.locator();
+    let mut consume = Consume::new(punch_file, index.data_blobs())?;
     let input = Input {
         map: &map,
         ahead: &ahead,
@@ -1705,6 +1928,9 @@ pub fn split_pbf(
     let set_table_ref = &set_table;
     let member_words_ref = &member_words;
     let completions_ref = &completions;
+    // The last pass over the way blobs.
+    consume.keep(&[&node_blobs, &relation_blobs]);
+    let mut consumed = way_blobs.chunks(WINDOW);
     struct WaysWindow {
         frames: ShardFrames,
         needs: Vec<u64>,
@@ -1805,6 +2031,7 @@ pub fn split_pbf(
         },
         |out| {
             ways_section.write(out.frames)?;
+            consume.window(consumed.next().unwrap_or_default());
             need_chunks.push(out.needs);
             member_mask_chunks.push(out.member_masks);
             for (shard, written) in out.written.iter().enumerate() {
@@ -1834,6 +2061,7 @@ pub fn split_pbf(
     need_chunks.push(area_node_needs);
     let needs = IdMasks::from_chunks(need_chunks, &set_table)?;
     let member_way_masks = IdMasks::from_chunks(member_mask_chunks, &set_table)?;
+    consume.flush();
     lap(&mut report, "ways: write");
     {
         let size = |len: usize, each: usize| (len * each) as u64;
@@ -1883,6 +2111,9 @@ pub fn split_pbf(
             .map_err(|error| error.to_string())?;
     }
     let needs_ref = &needs;
+    // The last pass over the node blobs.
+    consume.keep(&[&relation_blobs]);
+    let mut consumed = node_blobs.chunks(WINDOW);
     for_windows(
         &node_blobs,
         WINDOW,
@@ -1931,6 +2162,7 @@ pub fn split_pbf(
         },
         |(frames, own, foreign)| {
             shard_files.write(frames)?;
+            consume.window(consumed.next().unwrap_or_default());
             for shard in 0..shards {
                 report.shards[shard].nodes_own += own[shard];
                 report.shards[shard].nodes_foreign += foreign[shard];
@@ -1939,6 +2171,7 @@ pub fn split_pbf(
             Ok(())
         },
     )?;
+    consume.flush();
     lap(&mut report, "nodes: write");
 
     // The ways go after the nodes: the kernel appends them in the
@@ -2057,6 +2290,9 @@ pub fn split_pbf(
     let masks_ref = &masks;
     let window_firsts_ref = &window_firsts;
     let want_global = global.is_some();
+    // The last pass over any blob.
+    consume.keep(&[]);
+    let mut consumed = relation_blobs.chunks(RELATION_WINDOW);
     struct RelationsWindow {
         frames: ShardFrames,
         global: Vec<Vec<u8>>,
@@ -2134,6 +2370,7 @@ pub fn split_pbf(
         },
         |out| {
             relations_section.write(out.frames)?;
+            consume.window(consumed.next().unwrap_or_default());
             if let Some(file) = global.as_mut() {
                 for frame in out.global {
                     file.write_all(&frame).map_err(|error| error.to_string())?;
@@ -2154,6 +2391,7 @@ pub fn split_pbf(
         .into_iter()
         .map(|(path, _)| path)
         .collect();
+    report.input_bytes_released = consume.finish();
     lap(&mut report, "relations: write");
 
     // The relations after the ways.
@@ -2451,6 +2689,175 @@ fn index_and_histogram(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file of many blocks over 50.0..50.4 N, 19.0..19.4 E: 80 node
+    /// blocks, 12 way blocks and 2 relation blocks (multipolygons over ways,
+    /// and relations of them), sorted, or with the types interleaved.
+    fn many_blocks(sorted: bool) -> Vec<u8> {
+        use crate::test_pbf::{
+            TestNode, TestRelation, TestRelationMember, TestWay, node_block, pbf_file,
+            relation_block, way_block,
+        };
+        use osmpbfreader::osmformat::relation::MemberType;
+        const PER_BLOCK: i64 = 2_000;
+        const NODES: i64 = 80 * PER_BLOCK;
+        let names: Vec<String> = (0..NODES).map(|id| format!("node {id}")).collect();
+        let tags: Vec<[(&str, &str); 2]> = names
+            .iter()
+            .map(|name| [("name", name.as_str()), ("amenity", "bench")])
+            .collect();
+        let nodes: Vec<Vec<u8>> = (0..NODES / PER_BLOCK)
+            .map(|block| {
+                let nodes: Vec<TestNode<'_>> = (block * PER_BLOCK..(block + 1) * PER_BLOCK)
+                    .map(|i| TestNode {
+                        id: i + 1,
+                        lat: 50.0 + (i % 200) as f64 * 0.002,
+                        lng: 19.0 + (i / 200 % 200) as f64 * 0.002,
+                        tags: &tags[i as usize][..if i % 3 == 0 { 2 } else { 1 }],
+                    })
+                    .collect();
+                node_block(&nodes)
+            })
+            .collect();
+        let refs: Vec<Vec<i64>> = (0..12 * 300)
+            .map(|way| {
+                let first = (way * 17) % (NODES - 600) + 1;
+                (0..6).map(|step| first + step * 100).collect()
+            })
+            .collect();
+        let ways: Vec<Vec<u8>> = refs
+            .chunks(300)
+            .enumerate()
+            .map(|(block, chunk)| {
+                let ways: Vec<TestWay<'_>> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(i, node_ids)| TestWay {
+                        id: (block * 300 + i) as i64 + 1_000,
+                        node_ids,
+                        tags: &[("highway", "path")],
+                    })
+                    .collect();
+                way_block(&ways)
+            })
+            .collect();
+        let member = |member_type, member_id, role| TestRelationMember {
+            member_type,
+            member_id,
+            role,
+        };
+        let polygons: Vec<[TestRelationMember<'_>; 2]> = (0..100)
+            .map(|i| {
+                [
+                    member(MemberType::WAY, 1_000 + i * 35, "outer"),
+                    member(MemberType::WAY, 1_001 + i * 35, "inner"),
+                ]
+            })
+            .collect();
+        let parents: Vec<[TestRelationMember<'_>; 2]> = (0..50)
+            .map(|i| {
+                [
+                    member(MemberType::RELATION, 10_000 + i * 2, "part"),
+                    member(MemberType::NODE, 1 + i * 997, "label"),
+                ]
+            })
+            .collect();
+        let relations = [
+            relation_block(
+                &polygons
+                    .iter()
+                    .enumerate()
+                    .map(|(i, members)| TestRelation {
+                        id: 10_000 + i as i64,
+                        members,
+                        tags: &[("type", "multipolygon"), ("landuse", "grass")],
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+            relation_block(
+                &parents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, members)| TestRelation {
+                        id: 20_000 + i as i64,
+                        members,
+                        tags: &[("type", "site")],
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        ];
+        let blocks: Vec<Vec<u8>> = if sorted {
+            nodes.into_iter().chain(ways).chain(relations).collect()
+        } else {
+            let (mut nodes, mut ways) = (nodes.into_iter(), ways.into_iter());
+            let mut relations = relations.into_iter();
+            let mut blocks = Vec::new();
+            blocks.extend(nodes.by_ref().take(50));
+            blocks.extend(ways.by_ref().take(5));
+            blocks.extend(relations.next());
+            blocks.extend(nodes);
+            blocks.extend(ways);
+            blocks.extend(relations);
+            blocks
+        };
+        pbf_file(sorted, &blocks)
+    }
+
+    #[test]
+    fn a_consuming_split_writes_the_same_shards_and_empties_the_input() {
+        for sorted in [true, false] {
+            let bytes = many_blocks(sorted);
+            assert!(
+                bytes.len() > 3 * CONSUME_ALIGN as usize,
+                "{} bytes",
+                bytes.len()
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.osm.pbf");
+            std::fs::write(&input, &bytes).unwrap();
+            let first = PbfBlobIndex::scan(&input).unwrap().data_blobs()[0].payload_offset as usize;
+            let options = SplitOptions {
+                layout: SplitLayout::Given(ShardLayout::Grid {
+                    xs: vec![191_000_000, 193_000_000],
+                    ys: vec![502_000_000],
+                }),
+                compression: SplitCompression::Zlib(1),
+                relations_file: true,
+                dry_run: false,
+            };
+            let plain = split_pbf(&input, &dir.path().join("plain"), &options, |_| {}).unwrap();
+            assert_eq!(plain.input_bytes_released, 0);
+            assert_eq!(
+                std::fs::read(&input).unwrap(),
+                bytes,
+                "split_pbf leaves the input"
+            );
+            let consumed =
+                split_pbf_consuming(&input, &dir.path().join("consumed"), &options, |_| {})
+                    .unwrap();
+            let mut names: Vec<String> = (0..6).map(|s| format!("shard-{s:02}.osm.pbf")).collect();
+            names.push("relations.osm.pbf".into());
+            for name in &names {
+                let want = std::fs::read(dir.path().join("plain").join(name)).unwrap();
+                let got = std::fs::read(dir.path().join("consumed").join(name)).unwrap();
+                assert!(want.len() > 100, "{name} holds data");
+                assert!(want == got, "sorted {sorted}: {name} differs");
+            }
+            let after = std::fs::read(&input).unwrap();
+            assert_eq!(after.len(), bytes.len(), "the input keeps its length");
+            assert_eq!(after[..first], bytes[..first], "the header stays");
+            // A file system that cannot punch holes leaves the input whole.
+            if cfg!(target_os = "linux") && consumed.input_bytes_released > 0 {
+                assert_eq!(consumed.input_bytes_released, (bytes.len() - first) as u64);
+                assert!(
+                    after[first..].iter().all(|byte| *byte == 0),
+                    "sorted {sorted}"
+                );
+            } else {
+                assert_eq!(after, bytes);
+            }
+        }
+    }
 
     #[test]
     fn seek_matches_partition_point() {
