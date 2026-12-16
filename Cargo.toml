@@ -67,3 +67,7 @@ unimplemented = "warn"
 # The ingest passes thread many plain inputs through flat function signatures,
 # as in the meridian-routing workspace this crate came from.
 too_many_arguments = "allow"
+
+[[example]]
+name = "index_pbf"
+test = true

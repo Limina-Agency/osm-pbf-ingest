@@ -75,6 +75,17 @@ which is enough to read a PBF's header (bounds, feature flags) without
 decompressing any data. See
 `examples/` for more.
 
+### Recovering a streamed index refresh
+
+If `index_pbf --stdin` stops during publication, the PBF may be the previous
+or the new version and the index may be absent. Before the next indexed split,
+run `index_pbf <pbf> --index <idx>` with the original histogram options.
+This rebuilds the index from the PBF in one scan. Use distinct regular-file
+destinations in trusted local directories, with one writer per pair. Coordinate
+readers with the writer if they require a consistent pair during refresh.
+Directory entries are synced on Unix where supported. Power-loss recovery on
+other platforms depends on the filesystem.
+
 ## Applying change files
 
 The `changes` module keeps an extract fresh without a database. It reads OSM
