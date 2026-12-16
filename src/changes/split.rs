@@ -2467,7 +2467,7 @@ fn split(
         let need = needs_ref.get(id);
         own | need
     };
-    // Every relation's own shards first, then its parents', a few rounds.
+    // Every relation's own shards first, then propagate them to its parents.
     // Relations are numbered in file order, so a window's first number is
     // the count before it.
     let mut window_firsts = vec![0usize; relation_blobs.chunks(RELATION_WINDOW).count()];
@@ -2530,11 +2530,8 @@ fn split(
             Ok(())
         },
     )?;
-    for _ in 0..3 {
-        for (parent, child) in &children {
-            masks[*parent as usize] |= masks[*child as usize];
-        }
-    }
+    propagate_relation_masks(&mut masks, &mut children);
+    drop(children);
     let mut global = options
         .relations_file
         .then(|| -> Result<BufWriter<File>, String> {
@@ -2990,9 +2987,126 @@ fn index_and_histogram(
     Ok((index, summary, Some(histogram_of(counts))))
 }
 
+/// Propagate member shard masks to their parents until no mask grows.
+fn propagate_relation_masks(masks: &mut [u64], edges: &mut [(u32, u32)]) {
+    // Keep the compact edge storage, indexed by child so a changed mask
+    // only revisits its own parents. A relation can gain at most 64 bits.
+    edges.sort_unstable_by_key(|&(_, child)| child);
+    let mut pending = vec![false; masks.len()];
+    let mut work = Vec::new();
+    for &(_, child) in edges.iter() {
+        let i = child as usize;
+        if masks[i] != 0 && !pending[i] {
+            pending[i] = true;
+            work.push(child);
+        }
+    }
+    while let Some(child) = work.pop() {
+        pending[child as usize] = false;
+        let mask = masks[child as usize];
+        let first = edges.partition_point(|&(_, c)| c < child);
+        for &(parent, c) in &edges[first..] {
+            if c != child {
+                break;
+            }
+            let i = parent as usize;
+            if mask & !masks[i] != 0 {
+                masks[i] |= mask;
+                if !pending[i] {
+                    pending[i] = true;
+                    work.push(parent);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_and_cyclic_relations_reach_the_same_shard_in_both_input_orders() {
+        use crate::test_pbf::{
+            TestNode, TestRelation, TestRelationMember, node_block, pbf_file, relation_block,
+        };
+        use osmpbfreader::osmformat::relation::MemberType;
+
+        let node = node_block(&[TestNode {
+            id: 1,
+            lat: 50.0,
+            lng: 19.0,
+            tags: &[],
+        }]);
+        let members: Vec<Vec<_>> = (1..=8)
+            .map(|id| {
+                let child = match id {
+                    6 => 1,
+                    8 => 7,
+                    _ => id + 1,
+                };
+                let mut members = vec![TestRelationMember {
+                    member_type: MemberType::RELATION,
+                    member_id: child,
+                    role: "",
+                }];
+                if id == 6 {
+                    members.push(TestRelationMember {
+                        member_type: MemberType::NODE,
+                        member_id: 1,
+                        role: "",
+                    });
+                }
+                members
+            })
+            .collect();
+        let temp = tempfile::tempdir().unwrap();
+        let options = SplitOptions {
+            layout: SplitLayout::Given(ShardLayout::Grid {
+                xs: vec![],
+                ys: vec![],
+            }),
+            compression: SplitCompression::Zlib(1),
+            relations_file: true,
+            dry_run: false,
+        };
+        for reversed in [false, true] {
+            let mut relations: Vec<_> = members
+                .iter()
+                .enumerate()
+                .map(|(i, members)| TestRelation {
+                    id: i as i64 + 1,
+                    members,
+                    tags: &[],
+                })
+                .collect();
+            if reversed {
+                relations.reverse();
+            }
+            let bytes = pbf_file(false, &[node.clone(), relation_block(&relations)]);
+            let input = temp.path().join(format!("{reversed}.osm.pbf"));
+            std::fs::write(&input, &bytes).unwrap();
+            let index = PreparedIndex::build_file(&input, None).unwrap();
+            let indexed = split_pbf_with_index(
+                &input,
+                &temp.path().join(format!("{reversed}-indexed")),
+                &options,
+                &index,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(indexed.shards[0].relations, 6, "reversed={reversed}");
+            assert_eq!(std::fs::read(&input).unwrap(), bytes);
+            let consumed = split_pbf_consuming(
+                &input,
+                &temp.path().join(format!("{reversed}-consumed")),
+                &options,
+                |_| {},
+            )
+            .unwrap();
+            assert_eq!(consumed.shards[0].relations, 6, "reversed={reversed}");
+        }
+    }
 
     /// A file of many blocks over 50.0..50.4 N, 19.0..19.4 E: 80 node
     /// blocks, 12 way blocks and 2 relation blocks (multipolygons over ways,
