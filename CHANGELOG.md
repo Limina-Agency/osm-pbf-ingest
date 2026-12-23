@@ -1,6 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-23)
+
+### Breaking
+
+- `changes::SplitReport` has a new public field, `input_bytes_released`.
+  Code that builds the struct field by field must set it; code that only
+  reads the report is unaffected (#22).
 
 ### Splitting a file into shards
 
@@ -12,12 +18,37 @@
   the split fails. The shards are byte-identical to `split_pbf`'s. Germany
   into 64 shards: disk peak 10.7 to 5.6 GiB, same time.
   `SplitReport::input_bytes_released` gives the bytes freed, and the
-  `split_shards` example takes `--consume-input`.
+  `split_shards` example takes `--consume-input` (#22).
+- New `index_file::PreparedIndex` keeps a PBF's blob index, what each blob
+  holds with its ID ranges, and a balanced split's node histogram in a file
+  beside the PBF, and `changes::split_pbf_with_index` splits with it instead
+  of reading the input once more for them. That read took 88 s of Europe's
+  split on a runner whose page cache cannot hold the file. The index names
+  its PBF by length and a hash of its first and last MiB, and is refused
+  once the PBF changes. The new `index_pbf` example writes it, with
+  `--stdin` while a download arrives, and `split_shards` takes `--index`;
+  `--index` and `--consume-input` are separate modes (#23). If `index_pbf`
+  is interrupted, the PBF is the old or the new one, never a partial file,
+  and the index may be missing: the README says how to rebuild it (#26).
+- The split is faster: Germany into 64 shards on 4 threads takes 53 to 57 s
+  instead of 62 s. Its node passes check the last shard's area before
+  walking the layout, dense nodes are read straight from the wire, and
+  encoder and block buffers are reused from window to window. Shards are
+  byte-identical to before, apart from the nested relations below (#23).
+- The node map takes two bytes an entry instead of four, and the relation
+  member lists half their room. Those structures grow with the input and set
+  the peak on a continent; on Germany the reused buffers outweigh them, and
+  its peak rises from about 950 to 1,050 MiB (#23).
+- Relations nested in other relations reach every shard their members do,
+  however deep the nesting and whatever order the file has them in. Shards
+  were passed up through three rounds of parents, which could leave a deeper
+  parent out of a shard (#27).
 
-- New `index_file::PreparedIndex` and `changes::split_pbf_with_index` reuse the
-  blob index and matching node histogram from `index_pbf`; `split_shards`
-  accepts `--index`. The two options, `--index` and `--consume-input`, are
-  separate modes.
+### Reading faster
+
+- Dense node groups are decoded as they are walked instead of into three
+  vectors first: framing and walking Germany's 450 million nodes takes 7.2
+  CPU-seconds instead of 9.0 (#23).
 
 ### Locating more nodes than fit in memory
 
@@ -32,7 +63,7 @@
   time. Wayfarer's continental partition, which located Europe's road nodes
   in 8 such reads, reads the nodes once: on Poland in 4 slices, locating its
   road nodes took 36.8 s with `locate_nodes` and 10.9 s with this, about the
-  time of one `locate_nodes` read.
+  time of one `locate_nodes` read (#24).
 
 ## 0.8.0 (2026-12-10)
 
