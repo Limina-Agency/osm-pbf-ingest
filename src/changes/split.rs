@@ -453,7 +453,8 @@ pub struct SplitOptions {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SplitReport {
     pub input_bytes: u64,
-    /// Input bytes turned into holes by [`split_pbf_consuming`].
+    /// Input bytes turned into holes by [`split_pbf_consuming`] or
+    /// [`split_pbf_consuming_with_index`].
     pub input_bytes_released: u64,
     pub output_bytes: u64,
     pub passes: Vec<(String, f64)>,
@@ -1133,7 +1134,6 @@ fn for_windows<T: Send>(
                             }
                             ask_ahead(number);
                             let outcome = work(number, windows[number]);
-                            input.release(windows[number]);
                             if results.send((number, outcome)).is_err() {
                                 break;
                             }
@@ -1146,6 +1146,7 @@ fn for_windows<T: Send>(
         // workers after their current window.
         let tickets = tickets;
         let mut waiting = std::collections::BTreeMap::new();
+        let mut release = Release::new(input);
         let mut due = 0usize;
         while due < windows.len() {
             let (number, outcome) = result
@@ -1153,6 +1154,7 @@ fn for_windows<T: Send>(
                 .map_err(|_| "a split worker stopped".to_string())?;
             waiting.insert(number, outcome);
             while let Some(outcome) = waiting.remove(&due) {
+                release.window(windows[due]);
                 due += 1;
                 sink(outcome?)?;
                 let _ = tickets.send(());
@@ -1344,7 +1346,7 @@ fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<usize> {
 
 /// The mapped input, read a window at a time.
 struct Input<'m> {
-    // Only `release` reads it, and only on Unix.
+    // Only `Release` reads it, and only on Unix.
     #[cfg_attr(not(unix), allow(dead_code))]
     map: &'m Mmap,
     ahead: &'m ReadAhead,
@@ -1364,24 +1366,88 @@ impl Input<'_> {
         let (start, len) = Self::span(window).unwrap_or((0, 0));
         self.ahead.ask(start as u64, (start + len) as u64, block)
     }
+}
 
-    /// Lets the kernel drop the mapped pages of blobs already read. Under a
-    /// cgroup memory limit smaller than the extract, the pages a process
-    /// still maps are reclaimed late, while the page cache they turn back
-    /// into goes first (Europe in 8 GiB: killed with 4.8 GB anonymous and
-    /// 3.3 GB of the input mapped).
-    fn release(&self, window: &[BlobLocation]) {
-        #[cfg(unix)]
-        if let Some((start, len)) = Self::span(window) {
-            // SAFETY: the mapping is private and never written, so a page
-            // dropped here is read back from the file if it is touched again.
-            let _ = unsafe {
-                self.map
-                    .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len)
-            };
+/// Lets the kernel drop the mapped pages of blobs already read, behind the
+/// oldest window still being worked on. Under a cgroup memory limit smaller
+/// than the extract, the pages a process still maps are reclaimed late,
+/// while the page cache they turn back into goes first (Europe in 8 GiB:
+/// killed with 4.8 GB anonymous and 3.3 GB of the input mapped).
+///
+/// A page fault maps the cached pages around it too, up to a whole large
+/// folio. Dropping each window as its worker finished left behind what a
+/// neighbour's faults mapped of it afterwards, some 50 KiB a window, for the
+/// rest of the split (Europe: 1.3 GiB at the peak, in the first pass, when
+/// memory was free enough that the kernel took none of it back). So pages
+/// go a stretch at a time once every window up to its end is done, and each
+/// stretch starts [`RELEASE_OVERLAP`] before the last one's end.
+struct Release<'i, 'm> {
+    input: &'i Input<'m>,
+    /// The bytes of finished windows not yet dropped.
+    pending: Option<(usize, usize)>,
+}
+
+/// The input [`Release`] drops at a time.
+const RELEASE_STEP: usize = 32 << 20;
+/// How far before a fault the kernel may map: the largest folio, 2 MiB.
+const RELEASE_OVERLAP: usize = 2 << 20;
+
+impl<'i, 'm> Release<'i, 'm> {
+    fn new(input: &'i Input<'m>) -> Self {
+        Self {
+            input,
+            pending: None,
         }
-        #[cfg(not(unix))]
-        let _ = window;
+    }
+
+    /// Takes a window that is done with, as are all those before it.
+    fn window(&mut self, window: &[BlobLocation]) {
+        let Some((start, len)) = Input::span(window) else {
+            return;
+        };
+        let end = start + len;
+        let from = match self.pending {
+            // Windows follow each other in the file; a gap between them
+            // holds blobs this pass does not read.
+            Some((from, pending_end)) if start >= pending_end => from,
+            Some(_) => {
+                self.flush();
+                start.saturating_sub(RELEASE_OVERLAP)
+            }
+            None => start.saturating_sub(RELEASE_OVERLAP),
+        };
+        self.pending = Some((from, end));
+        if end - from >= RELEASE_STEP + RELEASE_OVERLAP {
+            self.flush();
+            self.pending = Some((end.saturating_sub(RELEASE_OVERLAP), end));
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some((start, end)) = self.pending.take() {
+            #[cfg(unix)]
+            {
+                // SAFETY: the mapping is private and never written, so a
+                // page dropped here is read back from the file if it is
+                // touched again.
+                let _ = unsafe {
+                    self.input.map.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        start,
+                        end - start,
+                    )
+                };
+            }
+            #[cfg(not(unix))]
+            let _ = (start, end, self.input);
+        }
+    }
+}
+
+impl Drop for Release<'_, '_> {
+    /// Drops the rest when the pass ends.
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1811,6 +1877,23 @@ pub fn split_pbf_with_index(
     progress: impl FnMut(&str),
 ) -> Result<SplitReport, String> {
     split(input, dir, options, false, Some(prepared), progress)
+}
+
+/// [`split_pbf_consuming`] with the input's [`PreparedIndex`] at hand: reads
+/// the input no more than [`split_pbf_with_index`] does, and gives its disk
+/// back as it goes. The output is the same, byte for byte.
+///
+/// **The input is destroyed**, as by [`split_pbf_consuming`], and the index
+/// is of no use after it.
+pub fn split_pbf_consuming_with_index(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    prepared: &PreparedIndex,
+    progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    let consume = !options.dry_run;
+    split(input, dir, options, consume, Some(prepared), progress)
 }
 
 fn split(
@@ -2835,7 +2918,7 @@ impl<'m> Sweep<'m> {
         {
             if at > self.released + 2 * SWEEP_STEP {
                 let end = at - SWEEP_STEP;
-                // SAFETY: as in `Input::release`.
+                // SAFETY: as in `Release::flush`.
                 let _ = unsafe {
                     self.map.unchecked_advise_range(
                         memmap2::UncheckedAdvice::DontNeed,
@@ -3250,31 +3333,120 @@ mod tests {
                 bytes,
                 "split_pbf leaves the input"
             );
-            let consumed =
-                split_pbf_consuming(&input, &dir.path().join("consumed"), &options, |_| {})
-                    .unwrap();
             let mut names: Vec<String> = (0..6).map(|s| format!("shard-{s:02}.osm.pbf")).collect();
             names.push("relations.osm.pbf".into());
-            for name in &names {
-                let want = std::fs::read(dir.path().join("plain").join(name)).unwrap();
-                let got = std::fs::read(dir.path().join("consumed").join(name)).unwrap();
-                assert!(want.len() > 100, "{name} holds data");
-                assert!(want == got, "sorted {sorted}: {name} differs");
-            }
-            let after = std::fs::read(&input).unwrap();
-            assert_eq!(after.len(), bytes.len(), "the input keeps its length");
-            assert_eq!(after[..first], bytes[..first], "the header stays");
-            // A file system that cannot punch holes leaves the input whole.
-            if cfg!(target_os = "linux") && consumed.input_bytes_released > 0 {
-                assert_eq!(consumed.input_bytes_released, (bytes.len() - first) as u64);
-                assert!(
-                    after[first..].iter().all(|byte| *byte == 0),
-                    "sorted {sorted}"
-                );
-            } else {
-                assert_eq!(after, bytes);
+            for indexed in [false, true] {
+                std::fs::write(&input, &bytes).unwrap();
+                let out = dir.path().join(format!("consumed-{indexed}"));
+                let consumed = if indexed {
+                    let prepared = PreparedIndex::build_file(&input, None).unwrap();
+                    split_pbf_consuming_with_index(&input, &out, &options, &prepared, |_| {})
+                } else {
+                    split_pbf_consuming(&input, &out, &options, |_| {})
+                }
+                .unwrap();
+                let case = format!("sorted {sorted}, indexed {indexed}");
+                for name in &names {
+                    let want = std::fs::read(dir.path().join("plain").join(name)).unwrap();
+                    let got = std::fs::read(out.join(name)).unwrap();
+                    assert!(want.len() > 100, "{name} holds data");
+                    assert!(want == got, "{case}: {name} differs");
+                }
+                let after = std::fs::read(&input).unwrap();
+                assert_eq!(after.len(), bytes.len(), "the input keeps its length");
+                assert_eq!(after[..first], bytes[..first], "the header stays");
+                // A file system that cannot punch holes leaves the input whole.
+                if cfg!(target_os = "linux") && consumed.input_bytes_released > 0 {
+                    assert_eq!(consumed.input_bytes_released, (bytes.len() - first) as u64);
+                    assert!(after[first..].iter().all(|byte| *byte == 0), "{case}");
+                } else {
+                    assert_eq!(after, bytes);
+                }
             }
         }
+    }
+
+    /// A consuming split that failed part way leaves holes between ends that
+    /// may still match the index's fingerprint: splitting the rest again
+    /// with that index must fail, not leave the holes' objects out.
+    #[test]
+    fn an_index_does_not_hide_the_holes_of_a_failed_consuming_split() {
+        for sorted in [true, false] {
+            let mut bytes = many_blocks(sorted);
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.osm.pbf");
+            std::fs::write(&input, &bytes).unwrap();
+            let prepared = PreparedIndex::build_file(&input, None).unwrap();
+            let path = PreparedIndex::default_path(&input);
+            prepared.write(&path).unwrap();
+            let middle = bytes.len() / 2;
+            let blobs = prepared.index().data_blobs();
+            let hole = blobs[blobs.partition_point(|blob| blob.payload_offset < middle as u64)];
+            let start = hole.payload_offset as usize;
+            bytes[start..start + hole.payload_len as usize].fill(0);
+            std::fs::write(&input, &bytes).unwrap();
+            let prepared = PreparedIndex::read(&path, &input).unwrap();
+            let options = SplitOptions {
+                layout: SplitLayout::Given(ShardLayout::Grid {
+                    xs: vec![192_000_000],
+                    ys: vec![],
+                }),
+                compression: SplitCompression::Zlib(1),
+                relations_file: true,
+                dry_run: false,
+            };
+            let out = dir.path().join("out");
+            let split = split_pbf_consuming_with_index(&input, &out, &options, &prepared, |_| {});
+            assert!(split.is_err(), "sorted {sorted}");
+        }
+    }
+
+    /// The pages of the input a pass has read are not left mapped, what a
+    /// neighbouring window's faults mapped of a finished one included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pass_leaves_none_of_the_input_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.osm.pbf");
+        std::fs::write(&path, many_blocks(true)).unwrap();
+        let index = PbfBlobIndex::scan(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        // SAFETY: read only, and the file is left alone while mapped.
+        let map = unsafe { Mmap::map(&file) }.unwrap();
+        let ahead = ReadAhead::new(&file);
+        let input = Input {
+            map: &map,
+            ahead: &ahead,
+        };
+        let mapped_kib = || -> u64 {
+            let range = format!("{:x}-", map.as_ptr() as usize);
+            std::fs::read_to_string("/proc/self/smaps")
+                .unwrap()
+                .lines()
+                .skip_while(|line| !line.starts_with(&range))
+                .find_map(|line| line.strip_prefix("Rss:"))
+                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap()
+        };
+        let mut sum = 0u64;
+        let mut most = 0u64;
+        for_windows(
+            index.data_blobs(),
+            2,
+            &input,
+            |_, window| {
+                let (start, len) = Input::span(window).unwrap();
+                Ok(map[start..start + len].iter().map(|b| u64::from(*b)).sum())
+            },
+            |part: u64| {
+                sum += part;
+                most = most.max(mapped_kib());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(sum > 0 && most > 0, "the pass read the mapping");
+        assert_eq!(mapped_kib(), 0);
     }
 
     #[test]

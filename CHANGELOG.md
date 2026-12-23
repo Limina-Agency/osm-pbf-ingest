@@ -16,8 +16,16 @@
 
 - New `index_file::PreparedIndex` and `changes::split_pbf_with_index` reuse the
   blob index and matching node histogram from `index_pbf`; `split_shards`
-  accepts `--index`. The two options, `--index` and `--consume-input`, are
-  separate modes.
+  accepts `--index`.
+
+- New `changes::split_pbf_consuming_with_index` does both: it skips the index
+  pass and gives the input's disk back. `split_shards` takes `--index` and
+  `--consume-input` together, which it refused before.
+
+- The splitter leaves none of the input mapped behind the blobs it has read.
+  Page faults of a neighbouring window mapped pages of a finished one again,
+  and they stayed mapped for the rest of the split: 1.3 GiB of the peak
+  resident memory of a Europe split with an index.
 
 ### Locating more nodes than fit in memory
 
