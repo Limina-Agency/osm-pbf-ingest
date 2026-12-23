@@ -31,6 +31,7 @@ use super::split_encode::{self, Framer, Kind, Member, Peeked, ShardEncoder};
 use crate::RelationMemberType;
 use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
 use crate::index_file::PreparedIndex;
+use crate::node_cells::{self, CELL, NodeCells, read_at};
 use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
 use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, decode_refs, for_each_node};
 use crate::pbf_writer::{BLOB_TYPE_HEADER, Header, encode_header, frame_blob};
@@ -54,8 +55,6 @@ const WINDOW: usize = 16;
 const RELATION_WINDOW: usize = 2;
 /// The most shards a split makes: a shard set is a `u64`.
 pub const MAX_SHARDS: usize = 64;
-/// One histogram cell, in 1e-7 degrees (0.05 degrees).
-const CELL: i64 = 500_000;
 
 /// How shard blocks are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -130,6 +129,25 @@ impl ShardLayout {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether every cut runs along the edges of the node cells, so that all
+    /// of a cell lies in one shard. A balanced layout's do, as it is cut from
+    /// the histogram on the same cells.
+    fn cuts_between_cells(&self) -> bool {
+        fn on_edge(at: i32) -> bool {
+            i64::from(at).rem_euclid(CELL) == 0
+        }
+        fn tree(node: &KdNode) -> bool {
+            match node {
+                KdNode::Leaf(_) => true,
+                KdNode::Split { at, low, high, .. } => on_edge(*at) && tree(low) && tree(high),
+            }
+        }
+        match self {
+            Self::Grid { xs, ys } => xs.iter().chain(ys).all(|at| on_edge(*at)),
+            Self::Tree { root } => tree(root),
         }
     }
 
@@ -491,6 +509,71 @@ pub struct ShardReport {
     pub ways: u64,
     pub relations: u64,
     pub bytes: u64,
+}
+
+/// The node map from the index's node cells rather than from the nodes, and
+/// how many nodes there are; the runs are the ones the nodes would give, a
+/// node of another shard being one of another cell too.
+fn node_map_from_cells(
+    cells: &NodeCells,
+    locator: &Locator<'_>,
+) -> Result<(NodeMapBuilder, u64), String> {
+    type Runs = (Vec<(i64, u16)>, u64);
+    let decode = |stretch: &(u64, &[u32])| -> Result<Runs, String> {
+        let bytes = cells.read(*stretch)?;
+        let mut runs: Vec<(i64, u16)> = Vec::new();
+        let mut nodes = 0u64;
+        let mut at = 0usize;
+        for len in stretch.1.iter().filter(|len| **len > 0) {
+            let blob = &bytes[at..at + *len as usize];
+            at += *len as usize;
+            nodes += node_cells::decode(
+                blob,
+                |(row, column)| {
+                    let edge = |cell: i32| (i64::from(cell) * CELL) as i32;
+                    locator.shard(edge(row), edge(column))
+                },
+                |id, shard| {
+                    if runs.last().is_none_or(|last| last.1 != shard) {
+                        runs.push((id, shard));
+                    }
+                },
+            )?;
+        }
+        Ok((runs, nodes))
+    };
+    // A few stretches are decoded while the ones before are added.
+    let stretches = cells.stretches(512 << 10);
+    let mut batches = stretches.chunks(2 * rayon::current_num_threads());
+    let mut decoded: Vec<Result<Runs, String>> = Vec::new();
+    let mut map = NodeMapBuilder::new();
+    let mut nodes = 0u64;
+    let mut last = None;
+    loop {
+        let batch = batches.next();
+        let (added, next) = rayon::join(
+            || -> Result<(), String> {
+                for runs in std::mem::take(&mut decoded) {
+                    let (runs, count) = runs?;
+                    nodes += count;
+                    for (start, shard) in runs {
+                        if last != Some(shard) {
+                            map.push(start, shard);
+                            last = Some(shard);
+                        }
+                    }
+                }
+                Ok(())
+            },
+            || batch.map(|batch| batch.par_iter().map(decode).collect::<Vec<_>>()),
+        );
+        added?;
+        match next {
+            Some(next) => decoded = next,
+            None => break,
+        }
+    }
+    Ok((map, nodes))
 }
 
 /// A node-id to shard map: runs of consecutive (present) ids in one shard.
@@ -1554,21 +1637,6 @@ impl Drop for ReadAhead {
     }
 }
 
-#[cfg(unix)]
-fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buffer, at)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buffer, at)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<usize> {
-    Ok(0)
-}
-
 /// The mapped input, read a window at a time.
 struct Input<'m> {
     // Only `Release` reads it, and only on Unix.
@@ -2161,7 +2229,7 @@ fn split(
     // looked at in the first pass; a sorted one only its node and relation
     // blobs.
     let classified = summary.method != crate::blob_index::ClassifyMethod::Assumed;
-    let first_blobs: Vec<BlobLocation> = if classified {
+    let mut first_blobs: Vec<BlobLocation> = if classified {
         index
             .blobs_containing_any(&[ObjectKind::Node, ObjectKind::Relation])
             .copied()
@@ -2220,6 +2288,32 @@ fn split(
     let mut node_map = NodeMapBuilder::new();
     let mut run_shard: Option<u16> = None;
     let mut lists: [Vec<BlobLocation>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // With the nodes' cells in the index, only the relations are read, and
+    // the index says what each blob holds.
+    let cells = prepared.and_then(|prepared| {
+        let cells = prepared.node_cells()?;
+        layout
+            .cuts_between_cells()
+            .then_some((cells, prepared.facts()))
+    });
+    let read_nodes = cells.is_none();
+    if let Some((cells, facts)) = cells {
+        (node_map, report.nodes) = node_map_from_cells(cells, locator)?;
+        for location in &first_blobs {
+            let contents = facts[location.index].contents;
+            let kinds = [
+                contents.has_nodes,
+                contents.has_ways,
+                contents.has_relations,
+            ];
+            for (list, holds) in lists.iter_mut().zip(kinds) {
+                if holds {
+                    list.push(*location);
+                }
+            }
+        }
+        first_blobs = lists[2].clone();
+    }
     for_windows(
         &first_blobs,
         WINDOW,
@@ -2262,15 +2356,17 @@ fn split(
                         }
                     };
                     kinds[1] |= view.is_some_and(|view| !view.ways.is_empty());
-                    for_each_node(&block, group, false, &mut pairs, |node, _, _| {
-                        kinds[0] = true;
-                        out.nodes += 1;
-                        let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
-                        if out.runs.last().is_none_or(|last| last.1 != shard) {
-                            out.runs.push((node.id, shard));
-                        }
-                        Ok(())
-                    })?;
+                    if read_nodes {
+                        for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+                            kinds[0] = true;
+                            out.nodes += 1;
+                            let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
+                            if out.runs.last().is_none_or(|last| last.1 != shard) {
+                                out.runs.push((node.id, shard));
+                            }
+                            Ok(())
+                        })?;
+                    }
                     for relation in view.iter().flat_map(|view| view.relations.iter()) {
                         kinds[2] = true;
                         block.tag_pairs(&relation.keys, &relation.vals, &mut pairs)?;
@@ -2300,7 +2396,7 @@ fn split(
             Ok((window.to_vec(), out))
         },
         |(window, out)| {
-            for (location, kinds) in window.iter().zip(&out.kinds) {
+            for (location, kinds) in window.iter().zip(&out.kinds).filter(|_| read_nodes) {
                 for kind in 0..3 {
                     if kinds[kind] {
                         lists[kind].push(*location);

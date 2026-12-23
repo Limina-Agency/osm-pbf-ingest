@@ -18,7 +18,10 @@
 //!   ([`PreparedIndex::blobs_with_ids`]);
 //! - optionally the node histogram the balanced split samples, so that
 //!   [`split_pbf_with_index`](crate::changes::split_pbf_with_index) skips
-//!   both the scan and the sampling.
+//!   both the scan and the sampling;
+//! - optionally, with [`PreparedIndex::build_to`], the map cell of every
+//!   node, about two bytes for each run of nodes in one cell, from which that
+//!   split tells the nodes' shards without reading the node blobs.
 //!
 //! The file names the PBF by its length and a hash of its first and last
 //! MiB; [`PreparedIndex::read`] refuses an index whose PBF has changed.
@@ -28,17 +31,24 @@ use crate::blob_index::{
     block_contents, header_from_block,
 };
 use crate::changes::split::{Cells, block_cells, histogram_of};
+use crate::node_cells::{self, NodeCells};
 use crate::osm_block::proto::OSMPBF::{BlobHeader, HeaderBlock};
 use crate::osm_block::{Block, Decoding, Group, for_each_node};
 use buffa::Message as _;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::hash::Hasher as _;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const MAGIC: &[u8; 8] = b"OSMPBFIX";
 const VERSION: u32 = 1;
+/// The version of an index with node cells: they follow the version, and the
+/// rest follows them, ending with where it begins.
+const VERSION_WITH_CELLS: u32 = 2;
+/// The magic and the version.
+const PREFIX_BYTES: u64 = 12;
 /// The bytes at each end of the PBF its fingerprint hashes.
 const FINGERPRINT_BYTES: usize = 1 << 20;
 
@@ -85,6 +95,36 @@ pub struct PreparedIndex {
     histogram: Option<NodeHistogram>,
     header_location: (u64, u32),
     fingerprint: u64,
+    node_cells: Option<NodeCells>,
+}
+
+/// Writes the blobs' node cells to the index file in blob order, as the
+/// workers get done with them.
+struct CellsWriter {
+    out: BufWriter<File>,
+    lens: Vec<u32>,
+    /// Cells of blobs whose turn has not come.
+    waiting: BTreeMap<usize, Vec<u8>>,
+    /// Some blob's ids do not rise, so there are no cells to be had.
+    given_up: bool,
+}
+
+impl CellsWriter {
+    fn push(&mut self, index: usize, cells: Option<Vec<u8>>) -> Result<(), String> {
+        let Some(cells) = cells.filter(|_| !self.given_up) else {
+            self.given_up = true;
+            self.waiting.clear();
+            return Ok(());
+        };
+        self.waiting.insert(index, cells);
+        while let Some(cells) = self.waiting.remove(&self.lens.len()) {
+            self.out
+                .write_all(&cells)
+                .map_err(|error| error.to_string())?;
+            self.lens.push(cells.len() as u32);
+        }
+        Ok(())
+    }
 }
 
 impl PreparedIndex {
@@ -102,9 +142,68 @@ impl PreparedIndex {
     /// node histogram of a balanced split is taken too.
     pub fn build(
         reader: impl Read,
-        mut tee: Option<&mut dyn Write>,
+        tee: Option<&mut dyn Write>,
         stride: Option<usize>,
     ) -> Result<Self, String> {
+        Self::build_with(reader, tee, stride, None)
+    }
+
+    /// [`build`](Self::build), writing the index to `path` as
+    /// [`write`](Self::write) does, with the map cell of every node in it:
+    /// they are too many to hold until then (Europe: about a gigabyte).
+    /// A PBF whose node ids do not rise gets an index without them.
+    pub fn build_to(
+        reader: impl Read,
+        tee: Option<&mut dyn Write>,
+        stride: Option<usize>,
+        path: &Path,
+    ) -> Result<Self, String> {
+        let fail = |error: std::io::Error| format!("{}: {error}", path.display());
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(fail)?;
+        let mut out = BufWriter::with_capacity(1 << 20, file);
+        out.write_all(MAGIC)
+            .and_then(|()| out.write_all(&VERSION_WITH_CELLS.to_le_bytes()))
+            .map_err(fail)?;
+        let cells = Mutex::new(CellsWriter {
+            out,
+            lens: Vec::new(),
+            waiting: BTreeMap::new(),
+            given_up: false,
+        });
+        let mut prepared = Self::build_with(reader, tee, stride, Some(&cells))?;
+        let cells = cells.into_inner().map_err(|_| "node cells".to_string())?;
+        if cells.given_up {
+            drop(cells);
+            prepared.write(path)?;
+            return Ok(prepared);
+        }
+        let file = cells.out.into_inner().map_err(|error| fail(error.into()))?;
+        prepared.node_cells = Some(NodeCells {
+            file: Arc::new(file),
+            start: PREFIX_BYTES,
+            lens: cells.lens,
+        });
+        let cells = prepared.node_cells.as_ref().expect("just set");
+        // The file's place is past the cells.
+        (&*cells.file)
+            .write_all(&prepared.tail(PREFIX_BYTES + cells.bytes()))
+            .map_err(fail)?;
+        Ok(prepared)
+    }
+
+    fn build_with(
+        reader: impl Read,
+        mut tee: Option<&mut dyn Write>,
+        stride: Option<usize>,
+        cells: Option<&Mutex<CellsWriter>>,
+    ) -> Result<Self, String> {
+        let node_cells = cells;
         let stride = stride.map(|stride| stride.max(1));
         let mut reader = BufReader::with_capacity(8 << 20, reader);
         let mut ends = Ends::default();
@@ -125,8 +224,20 @@ impl PreparedIndex {
                             let mut inflater = flate2::Decompress::new(true);
                             for (index, payload) in receive {
                                 let sample = stride.is_some_and(|stride| index % stride == 0);
-                                let outcome = blob_facts(&payload, index, &mut inflater, sample);
-                                let outcome = outcome.map(|(facts, cells)| {
+                                let outcome = blob_facts(
+                                    &payload,
+                                    index,
+                                    &mut inflater,
+                                    sample,
+                                    node_cells.is_some(),
+                                );
+                                let outcome = outcome.and_then(|(facts, cells, runs)| {
+                                    if let Some(node_cells) = node_cells {
+                                        node_cells
+                                            .lock()
+                                            .map_err(|_| "node cells".to_string())?
+                                            .push(index, runs)?;
+                                    }
                                     if let Some(cells) = cells
                                         && let Ok(mut total) = total.lock()
                                     {
@@ -134,7 +245,7 @@ impl PreparedIndex {
                                             *total.entry(cell).or_insert(0) += count;
                                         }
                                     }
-                                    facts
+                                    Ok(facts)
                                 });
                                 if let Ok(mut facts) = facts.lock() {
                                     if facts.len() <= index {
@@ -236,6 +347,7 @@ impl PreparedIndex {
             histogram,
             header_location,
             fingerprint: ends.fingerprint(offset),
+            node_cells: None,
         })
     }
 
@@ -264,6 +376,10 @@ impl PreparedIndex {
         self.histogram.as_ref()
     }
 
+    pub(crate) fn node_cells(&self) -> Option<&NodeCells> {
+        self.node_cells.as_ref()
+    }
+
     /// The blobs holding an object of `kind` whose id range reaches one of
     /// `ids`, in file order. `ids` must be sorted.
     pub fn blobs_with_ids<'a>(
@@ -286,9 +402,30 @@ impl PreparedIndex {
 
     /// Writes the index to `path`.
     pub fn write(&self, path: &Path) -> Result<(), String> {
+        let fail = |error: std::io::Error| format!("{}: {error}", path.display());
+        let mut out = BufWriter::new(File::create(path).map_err(fail)?);
+        let version = match self.node_cells {
+            None => VERSION,
+            Some(_) => VERSION_WITH_CELLS,
+        };
+        out.write_all(MAGIC)
+            .and_then(|()| out.write_all(&version.to_le_bytes()))
+            .map_err(fail)?;
+        let mut at = PREFIX_BYTES;
+        for stretch in self.node_cells.iter().flat_map(|c| c.stretches(8 << 20)) {
+            let cells = self.node_cells.as_ref().expect("stretches of them");
+            let bytes = cells.read(stretch)?;
+            at += bytes.len() as u64;
+            out.write_all(&bytes).map_err(fail)?;
+        }
+        out.write_all(&self.tail(at))
+            .and_then(|()| out.flush())
+            .map_err(fail)
+    }
+
+    /// All of the index file but the node cells, for it to begin at `at`.
+    fn tail(&self, at: u64) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend_from_slice(MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
         out.extend_from_slice(&self.index.file_len().to_le_bytes());
         out.extend_from_slice(&self.fingerprint.to_le_bytes());
         put_varint(&mut out, self.header_location.0);
@@ -331,18 +468,54 @@ impl PreparedIndex {
                 }
             }
         }
-        let file = File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
-        let mut file = BufWriter::new(file);
-        file.write_all(&out)
-            .and_then(|()| file.flush())
-            .map_err(|error| format!("{}: {error}", path.display()))
+        if let Some(cells) = &self.node_cells {
+            put_varint(&mut out, cells.lens.len() as u64);
+            for len in &cells.lens {
+                put_varint(&mut out, u64::from(*len));
+            }
+            out.extend_from_slice(&at.to_le_bytes());
+        }
+        out
     }
 
     /// Reads the index of `pbf` from `path`, checking that it is the index
     /// of that file as it is now.
     pub fn read(path: &Path, pbf: &Path) -> Result<Self, String> {
-        let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
         let fail = |what: &str| format!("{}: {what}", path.display());
+        let failed = |error: std::io::Error| fail(&error.to_string());
+        let mut file = File::open(path).map_err(failed)?;
+        let len = file.metadata().map_err(failed)?.len();
+        let mut prefix = [0u8; PREFIX_BYTES as usize];
+        if len < PREFIX_BYTES {
+            return Err(fail("not a PBF index"));
+        }
+        file.read_exact(&mut prefix).map_err(failed)?;
+        if prefix[..8] != MAGIC[..] {
+            return Err(fail("not a PBF index"));
+        }
+        let version = u32::from_le_bytes(prefix[8..].try_into().unwrap_or_default());
+        // Where the part after the node cells begins and ends.
+        let (tail, end) = match version {
+            VERSION => (PREFIX_BYTES, len),
+            VERSION_WITH_CELLS => {
+                let end = len.saturating_sub(8).max(PREFIX_BYTES);
+                let mut tail = [0u8; 8];
+                file.seek(SeekFrom::Start(end))
+                    .and_then(|_| file.read_exact(&mut tail))
+                    .map_err(|_| fail("the index is cut short"))?;
+                (u64::from_le_bytes(tail), end)
+            }
+            _ => {
+                return Err(fail(&format!(
+                    "index version {version}, not {VERSION} or {VERSION_WITH_CELLS}"
+                )));
+            }
+        };
+        if tail < PREFIX_BYTES || tail > end {
+            return Err(fail("the index is cut short"));
+        }
+        let mut bytes = vec![0u8; (end - tail) as usize];
+        node_cells::read_exact_at(&file, &mut bytes, tail).map_err(failed)?;
         let mut at = 0usize;
         let mut take = |len: usize| -> Result<&[u8], String> {
             let slice = bytes
@@ -351,13 +524,6 @@ impl PreparedIndex {
             at += len;
             Ok(slice)
         };
-        if take(8)? != MAGIC {
-            return Err(fail("not a PBF index"));
-        }
-        let version = u32::from_le_bytes(take(4)?.try_into().unwrap_or_default());
-        if version != VERSION {
-            return Err(fail(&format!("index version {version}, not {VERSION}")));
-        }
         let file_len = u64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
         let fingerprint = u64::from_le_bytes(take(8)?.try_into().unwrap_or_default());
         let mut pbf_file =
@@ -432,6 +598,27 @@ impl PreparedIndex {
         if end > file_len {
             return Err(fail("blobs past the end of the PBF"));
         }
+        let node_cells = if version == VERSION_WITH_CELLS {
+            if varint(&mut at)? as usize != count {
+                return Err(fail("node cells of other blobs"));
+            }
+            let lens = (0..count)
+                .map(|_| {
+                    u32::try_from(varint(&mut at)?).map_err(|_| fail("a blob's cells too large"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let cells = NodeCells {
+                file: Arc::new(file),
+                start: PREFIX_BYTES,
+                lens,
+            };
+            if PREFIX_BYTES + cells.bytes() != tail {
+                return Err(fail("node cells of another length"));
+            }
+            Some(cells)
+        } else {
+            None
+        };
         let header = read_header(&mut pbf_file, header_location)
             .map_err(|error| format!("{}: {error}", pbf.display()))?;
         let known: Vec<BlockContents> = facts.iter().map(|facts| facts.contents).collect();
@@ -443,17 +630,21 @@ impl PreparedIndex {
             histogram,
             header_location,
             fingerprint,
+            node_cells,
         })
     }
 }
 
-/// One blob's facts, and its histogram cells when `sample`.
+/// One blob's facts, its histogram cells when `sample`, and its nodes' cells
+/// when `node_cells`, unless its ids do not rise.
+#[allow(clippy::type_complexity)]
 fn blob_facts(
     payload: &[u8],
     index: usize,
     inflater: &mut flate2::Decompress,
     sample: bool,
-) -> Result<(BlobFacts, Option<Cells>), String> {
+    node_cells: bool,
+) -> Result<(BlobFacts, Option<Cells>, Option<Vec<u8>>), String> {
     let bytes = inflate(payload, index, inflater)?;
     let block = Block::decode_with(&bytes, Decoding::Wire)?;
     let mut ids: [Option<(i64, i64)>; 3] = [None; 3];
@@ -463,12 +654,22 @@ fn blob_facts(
             Some((first, last)) => (first.min(id), last.max(id)),
         });
     };
+    let contents = block_contents(&block);
+    let mut runs = Some(Vec::new()).filter(|_| node_cells);
     let mut pairs = Vec::new();
+    if contents.has_nodes
+        && let Some(out) = &mut runs
+        && !node_cells::encode(&block, out, |id| note(0, id))?
+    {
+        runs = None;
+    }
     for group in block.each_group() {
-        for_each_node(&block, group, false, &mut pairs, |node, _, _| {
-            note(0, node.id);
-            Ok(())
-        })?;
+        if !node_cells {
+            for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+                note(0, node.id);
+                Ok(())
+            })?;
+        }
         match group {
             Group::Ways(ways) => ways.iter().for_each(|way| note(1, way.id)),
             Group::View(view) => {
@@ -485,13 +686,7 @@ fn blob_facts(
     } else {
         None
     };
-    Ok((
-        BlobFacts {
-            contents: block_contents(&block),
-            ids,
-        },
-        cells,
-    ))
+    Ok((BlobFacts { contents, ids }, cells, runs))
 }
 
 /// A blob payload's block, inflated.
