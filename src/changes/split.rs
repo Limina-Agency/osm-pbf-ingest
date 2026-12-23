@@ -33,7 +33,9 @@ use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
 use crate::index_file::PreparedIndex;
 use crate::node_cells::{self, CELL, NodeCells, read_at};
 use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
-use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, decode_refs, for_each_node};
+use crate::osm_block::{
+    Block, Decoding, Group, PlainWay, TagPair, append_refs, decode_refs, for_each_node,
+};
 use crate::pbf_writer::{BLOB_TYPE_HEADER, Header, encode_header, frame_blob};
 use crate::tags::{Repeat, TagsRef};
 use buffa::Message as _;
@@ -43,6 +45,7 @@ use rustc_hash::FxHashMap as HashMap;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
@@ -665,6 +668,7 @@ impl<T: Copy> Chunked<T> {
     /// One list, made a chunk at a time, each let go once copied.
     fn into_vec(self) -> Vec<T> {
         let mut all = Vec::with_capacity(self.len);
+        in_huge_pages(all.spare_capacity_mut());
         for chunk in self.chunks {
             all.extend_from_slice(&chunk);
         }
@@ -802,61 +806,123 @@ impl NodeMap {
             let index = starts.partition_point(|start| *start <= id);
             return (index > 0).then(|| shards[index - 1]);
         }
+        self.run_of(id).0
+    }
+
+    /// The shard of `id`, and ids around it that have the same: its run, as
+    /// far as the bucket shows it. Not for a plain map.
+    #[inline]
+    fn run_of(&self, id: i64) -> (Option<u16>, Range<i64>) {
         if id < self.first {
             // Every run starts at or after the first.
-            return None;
+            return (None, i64::MIN..self.first);
         }
         let bucket = (id >> BUCKET_BITS) as usize;
         if bucket + 1 >= self.heads.len() {
-            return self.tail;
+            return (self.tail, id..i64::MAX);
         }
         let low = self.heads[bucket] as usize;
         let high = self.heads[bucket + 1] as usize;
-        let offset = (id & ((1 << BUCKET_BITS) - 1)) as u32;
+        let base = id >> BUCKET_BITS << BUCKET_BITS;
+        // Past every entry that starts at or before the id.
+        let until = entry((id - base) as u32, SHARD_MASK);
         let entries = &self.entries[low..high];
-        // The first entry is at offset 0, so some entry covers the id.
-        let at = if entries.len() <= 16 {
-            // Entries are in offset order: the covering one is the last at
-            // or before the id, counted without a branch per entry.
-            entries[1..]
+        // The first entry is at offset 0, so some entry covers the id: the
+        // last at or before it. Entries are in offset order, so in a bucket
+        // of few they are counted, without a branch per entry.
+        let after = if entries.len() <= 64 {
+            entries
                 .iter()
-                .map(|packed| usize::from(unpack(*packed) >> SHARD_BITS <= offset))
-                .sum::<usize>()
+                .map(|entry| Entry::from(*entry <= until))
+                .sum::<Entry>() as usize
         } else {
-            entries.partition_point(|packed| unpack(*packed) >> SHARD_BITS <= offset) - 1
+            entries.partition_point(|entry| *entry <= until)
         };
-        Some((unpack(entries[at]) & SHARD_MASK) as u16)
+        let end = entries.get(after).map_or(1 << BUCKET_BITS, |next| {
+            i64::from(unpack(*next) >> SHARD_BITS)
+        });
+        let covering = unpack(entries[after - 1]);
+        (
+            Some((covering & SHARD_MASK) as u16),
+            base + i64::from(covering >> SHARD_BITS)..base + end,
+        )
     }
 
-    /// [`get`](Self::get) for every id of `ids`, into `out`. The bucket
-    /// heads of all the ids are fetched first, then their entries, so the
-    /// cache misses of one way's nodes overlap instead of following one
-    /// another.
+    /// [`get`](Self::get) for every id of `ids`, into `out`: best for the
+    /// ids of many ways at once. The bucket heads are fetched some ids ahead
+    /// and the entries fewer ahead, so that the cache misses of many ids
+    /// overlap instead of following one another; and an id in the run of the
+    /// id before it takes that one's shard.
     fn get_many(&self, ids: &[i64], out: &mut Vec<Option<u16>>) {
+        /// How many ids ahead an id's entries are fetched, and its bucket
+        /// head as many again.
+        const AHEAD: usize = 24;
         out.clear();
-        if self.plain.is_some() || ids.len() < 2 {
+        if self.plain.is_some() {
             out.extend(ids.iter().map(|id| self.get(*id)));
             return;
         }
+        out.reserve(ids.len());
         let buckets = self.heads.len().saturating_sub(1);
-        for id in ids {
-            let bucket = (*id >> BUCKET_BITS) as usize;
-            if *id >= 0 && bucket < buckets {
+        let bucket_of = |id: i64| {
+            usize::try_from(id >> BUCKET_BITS)
+                .ok()
+                .filter(|bucket| *bucket < buckets)
+        };
+        let fetch_head = |id: i64| {
+            if let Some(bucket) = bucket_of(id) {
                 prefetch(&self.heads[bucket]);
             }
-        }
-        for id in ids {
-            let bucket = (*id >> BUCKET_BITS) as usize;
-            if *id >= 0 && bucket < buckets {
+        };
+        let fetch_entries = |id: i64| {
+            if let Some(bucket) = bucket_of(id) {
                 prefetch(&self.entries[self.heads[bucket] as usize]);
             }
+        };
+        ids.iter().take(2 * AHEAD).for_each(|id| fetch_head(*id));
+        ids.iter().take(AHEAD).for_each(|id| fetch_entries(*id));
+        let mut run = 0..0;
+        let mut shard = None;
+        for (at, id) in ids.iter().enumerate() {
+            if let Some(ahead) = ids.get(at + 2 * AHEAD) {
+                fetch_head(*ahead);
+            }
+            if let Some(ahead) = ids.get(at + AHEAD) {
+                fetch_entries(*ahead);
+            }
+            if !run.contains(id) {
+                (shard, run) = self.run_of(*id);
+            }
+            out.push(shard);
         }
-        out.extend(ids.iter().map(|id| self.get(*id)));
     }
 
     fn cursor(&self) -> MapCursor<'_> {
         MapCursor { map: self }
     }
+}
+
+/// Asks the kernel to hold a list that is about to be filled in huge pages,
+/// where it does so on request. A list of hundreds of MiB read at random
+/// misses the CPU's address cache at nearly every read in pages of 4 KiB.
+fn in_huge_pages<T>(room: &mut [std::mem::MaybeUninit<T>]) {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE: usize = 2 << 20;
+        let bytes = size_of_val(room);
+        let start = room.as_mut_ptr() as usize;
+        let (from, to) = (start.next_multiple_of(HUGE), (start + bytes) / HUGE * HUGE);
+        if from < to {
+            // SAFETY: the range lies inside `room`; the advice changes how
+            // its memory is held, not what it holds. A kernel that refuses
+            // leaves it as it was.
+            unsafe {
+                libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_HUGEPAGE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = room;
 }
 
 /// Asks the CPU to start loading `value`'s cache line.
@@ -1482,6 +1548,11 @@ fn for_windows<T: Send>(
     })
 }
 
+/// How many ways' nodes are looked up in the node map at a time: enough that
+/// most lookups are fetched ahead ([`NodeMap::get_many`]), few enough that
+/// their ids and shards stay in the CPU's own cache.
+const LOOKUP_WAYS: usize = 512;
+
 /// The ways of a block in file order, from views or from the wire.
 #[derive(Clone, Copy)]
 enum WayRef<'b, 'a> {
@@ -1498,12 +1569,18 @@ impl<'b, 'a> WayRef<'b, 'a> {
     }
 
     fn node_ids(&self, block: &Block<'a>, node_ids: &mut Vec<i64>) -> Result<(), String> {
+        node_ids.clear();
+        self.append_node_ids(block, node_ids)
+    }
+
+    /// The way's node ids, after those already in `node_ids`.
+    fn append_node_ids(&self, block: &Block<'a>, node_ids: &mut Vec<i64>) -> Result<(), String> {
         match self {
             Self::View(way) => {
-                block.way_node_ids(way, node_ids);
+                block.append_way_node_ids(way, node_ids);
                 Ok(())
             }
-            Self::Plain(way) => way.node_ids(node_ids),
+            Self::Plain(way) => append_refs(way.refs(), node_ids),
         }
     }
 
@@ -2717,49 +2794,65 @@ fn split(
             for location in window {
                 let bytes = buffer.read(map, location, &mut inflater)?;
                 let block = Block::decode_with(bytes, Decoding::Wire)?;
-                for way in ways_of(&block) {
-                    out.ways += 1;
-                    let id = way.id();
-                    way.node_ids(&block, &mut node_ids)?;
+                let mut ways = ways_of(&block);
+                let mut batch = Vec::with_capacity(LOOKUP_WAYS);
+                loop {
+                    batch.clear();
+                    node_ids.clear();
+                    for way in ways.by_ref().take(LOOKUP_WAYS) {
+                        way.append_node_ids(&block, &mut node_ids)?;
+                        batch.push((way, node_ids.len()));
+                    }
+                    if batch.is_empty() {
+                        break;
+                    }
                     node_map.get_many(&node_ids, &mut node_shards);
-                    let touched = node_shards
-                        .iter()
-                        .flatten()
-                        .fold(0u64, |mask, shard| mask | bit(*shard));
-                    let number = set_table.number_cached(&mut set_cache, touched)?;
-                    out.sets.push(number);
-                    if touched & touched.wrapping_sub(1) != 0 {
-                        out.crossing += 1;
-                        push_needs(
-                            &node_ids,
-                            &node_shards,
+                    let mut start = 0;
+                    for (way, end) in &batch {
+                        let (node_ids, node_shards) =
+                            (&node_ids[start..*end], &node_shards[start..*end]);
+                        start = *end;
+                        out.ways += 1;
+                        let id = way.id();
+                        let touched = node_shards
+                            .iter()
+                            .flatten()
+                            .fold(0u64, |mask, shard| mask | bit(*shard));
+                        let number = set_table.number_cached(&mut set_cache, touched)?;
+                        out.sets.push(number);
+                        if touched & touched.wrapping_sub(1) != 0 {
+                            out.crossing += 1;
+                            push_needs(
+                                node_ids,
+                                node_shards,
+                                touched,
+                                &set_table,
+                                &mut set_cache,
+                                &mut out.needs,
+                            )?;
+                        }
+                        let position = seek(&member_ways, &mut member_at, id, |way| *way);
+                        if member_ways.get(position) != Some(&id) {
+                            continue;
+                        }
+                        join_set(
+                            &member_numbers[position],
                             touched,
                             &set_table,
                             &mut set_cache,
-                            &mut out.needs,
                         )?;
-                    }
-                    let position = seek(&member_ways, &mut member_at, id, |way| *way);
-                    if member_ways.get(position) != Some(&id) {
-                        continue;
-                    }
-                    join_set(
-                        &member_numbers[position],
-                        touched,
-                        &set_table,
-                        &mut set_cache,
-                    )?;
-                    let first = seek(&area_ways, &mut area_at, id, |w| MemberOf::way(*w));
-                    let mut in_area = false;
-                    for word in area_ways[first..]
-                        .iter()
-                        .take_while(|w| MemberOf::way(**w) == id)
-                    {
-                        in_area = true;
-                        out.areas.push((MemberOf::relation(*word), touched));
-                    }
-                    if in_area {
-                        out.kept.push(id, number, way.refs(&node_ids, &mut refs));
+                        let first = seek(&area_ways, &mut area_at, id, |w| MemberOf::way(*w));
+                        let mut in_area = false;
+                        for word in area_ways[first..]
+                            .iter()
+                            .take_while(|w| MemberOf::way(**w) == id)
+                        {
+                            in_area = true;
+                            out.areas.push((MemberOf::relation(*word), touched));
+                        }
+                        if in_area {
+                            out.kept.push(id, number, way.refs(node_ids, &mut refs));
+                        }
                     }
                 }
             }
@@ -4041,8 +4134,18 @@ mod tests {
         let mut ids: Vec<i64> = vec![0, 1, 3, 4_095, 4_096, 4_097, 8_191, 8_192, 1 << 21];
         ids.extend((0..5_000).map(|i| (i * 7_919) % ((4 << 20) + 50_000)));
         ids.extend((0..2_000).map(|i| (3 << 20) + i * 97));
-        for id in ids {
-            assert_eq!(cursor.get(id), plain(id), "id {id}");
+        for id in &ids {
+            assert_eq!(cursor.get(*id), plain(*id), "id {id}");
+        }
+        // Many at once, in any number, as one at a time.
+        let mut many = Vec::new();
+        for count in [0, 1, 2, 23, 24, 25, 47, 48, 49, ids.len()] {
+            map.get_many(&ids[..count], &mut many);
+            assert!(
+                many.iter()
+                    .copied()
+                    .eq(ids[..count].iter().map(|id| plain(*id)))
+            );
         }
     }
 
@@ -4147,8 +4250,14 @@ mod tests {
                 let index = starts.partition_point(|start| *start <= id);
                 (index > 0).then(|| shards[index - 1])
             };
-            for id in (-100..20_000).chain([1 << 40, i64::MAX, i64::MIN]) {
+            let ids: Vec<i64> = (-100..20_000)
+                .chain([1 << 40, i64::MAX, i64::MIN])
+                .collect();
+            let mut many = Vec::new();
+            map.get_many(&ids, &mut many);
+            for (id, looked_up) in ids.into_iter().zip(many) {
                 assert_eq!(map.get(id), plain(id), "{starts:?} id {id}");
+                assert_eq!(looked_up, plain(id), "{starts:?} id {id}, of many");
             }
         }
     }

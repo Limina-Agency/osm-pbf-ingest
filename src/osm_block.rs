@@ -285,6 +285,12 @@ impl<'a> Block<'a> {
     /// The way's node IDs, decoded into `node_ids`.
     pub(crate) fn way_node_ids(&self, way: &WayView<'a>, node_ids: &mut Vec<i64>) {
         node_ids.clear();
+        self.append_way_node_ids(way, node_ids);
+    }
+
+    /// [`way_node_ids`](Self::way_node_ids), after those already in
+    /// `node_ids`.
+    pub(crate) fn append_way_node_ids(&self, way: &WayView<'a>, node_ids: &mut Vec<i64>) {
         let mut id = 0i64;
         for delta in &way.refs {
             id += delta;
@@ -403,9 +409,23 @@ pub(crate) struct PlainWay<'a> {
 /// The node IDs of a way's packed `refs`, into `node_ids`.
 pub(crate) fn decode_refs(refs: &[u8], node_ids: &mut Vec<i64>) -> Result<(), String> {
     node_ids.clear();
+    append_refs(refs, node_ids)
+}
+
+/// [`decode_refs`], after the node IDs already in `node_ids`.
+pub(crate) fn append_refs(refs: &[u8], node_ids: &mut Vec<i64>) -> Result<(), String> {
     let mut id = 0i64;
-    for delta in Packed::new(refs) {
-        id = id.wrapping_add(wire::zigzag(delta?));
+    let mut pos = 0;
+    while let Some(&byte) = refs.get(pos) {
+        // Most nodes of a way were drawn one after another: a delta of one
+        // byte.
+        let delta = if byte < 0x80 {
+            pos += 1;
+            u64::from(byte)
+        } else {
+            wire::varint(refs, &mut pos).ok_or("malformed packed varint")?
+        };
+        id = id.wrapping_add(wire::zigzag(delta));
         node_ids.push(id);
     }
     Ok(())
