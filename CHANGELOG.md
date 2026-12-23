@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Exporting a routing graph
+
+- New `graph::build_graph` reads the ways a walk, bike or drive profile may
+  use and returns them as a `RoadGraph`: nodes where ways meet or end, and
+  edges with their length, class, direction, speed, access, chosen way tags
+  and geometry. `RoadGraph::write_csv` writes two tables and
+  `RoadGraph::write_graphml` a directed graph for NetworkX or igraph. The
+  drivable network of Małopolskie (585,581 nodes, 622,493 edges) builds in
+  1.5 s on 4 threads. `examples/export_graph.rs` runs it.
+
 ### Splitting a file into shards
 
 - New `changes::split_pbf_consuming` splits as `split_pbf` does and gives

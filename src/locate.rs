@@ -116,7 +116,9 @@ pub struct NodeLocations {
 }
 
 impl NodeLocations {
-    fn at(&self, position: usize) -> Option<(i32, i32)> {
+    /// The location, in 1e-7 degrees, of the ID at `position` in
+    /// [`node_ids`](Self::node_ids), when the file holds it.
+    pub(crate) fn at(&self, position: usize) -> Option<(i32, i32)> {
         (self.found[position / 64] & (1u64 << (position % 64)) != 0)
             .then(|| self.decimicro[position])
     }
@@ -219,6 +221,13 @@ impl NodeLocationsCursor<'_> {
 
     /// As [`get`](Self::get), in 1e-7 degree units.
     pub fn get_decimicro(&mut self, node_id: i64) -> Option<(i32, i32)> {
+        let position = self.position(node_id)?;
+        self.locations.at(position)
+    }
+
+    /// Where `node_id` is in [`NodeLocations::node_ids`], when it was asked
+    /// for, whether or not the file holds it.
+    pub(crate) fn position(&mut self, node_id: i64) -> Option<usize> {
         let locations = self.locations;
         let ids = &locations.ids;
         let position = match self.last {
@@ -227,7 +236,7 @@ impl NodeLocationsCursor<'_> {
             _ => locations.index.position(ids, node_id)?,
         };
         self.last = Some(position);
-        locations.at(position)
+        Some(position)
     }
 }
 
