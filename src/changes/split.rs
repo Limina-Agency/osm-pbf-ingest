@@ -937,7 +937,15 @@ impl SetTable {
 struct IdMasks {
     words: Vec<u64>,
     masks: Vec<u64>,
+    /// Where the words of each `1 << bucket_bits` ids from the first begin,
+    /// about [`IDS_PER_BUCKET`] of them: an id is searched for among those.
+    /// A search of all the words misses the cache at nearly every step, and
+    /// the relations look up every member (Europe: 48 million ways).
+    heads: Vec<u32>,
+    bucket_bits: u32,
 }
+
+const IDS_PER_BUCKET: u64 = 8;
 
 /// Ids from -2^47 to 2^47 fit a word over a 16-bit set number.
 const ID_BIAS: i64 = 1 << 47;
@@ -952,6 +960,35 @@ impl IdMasks {
 
     fn id(word: u64) -> i64 {
         (word >> 16) as i64 - ID_BIAS
+    }
+
+    /// From words sorted by id, each id once.
+    fn new(words: Vec<u64>, masks: Vec<u64>) -> Self {
+        let mut ids = Self {
+            words,
+            masks,
+            heads: Vec::new(),
+            bucket_bits: 0,
+        };
+        let (Some(first), Some(last)) = (ids.words.first(), ids.words.last()) else {
+            return ids;
+        };
+        if u32::try_from(ids.words.len()).is_err() {
+            return ids;
+        }
+        let (first, last) = (first >> 16, last >> 16);
+        let spread = (last - first) / ids.words.len() as u64 * IDS_PER_BUCKET;
+        ids.bucket_bits = 64 - (spread | 1).leading_zeros();
+        let buckets = ((last - first) >> ids.bucket_bits) as usize + 1;
+        ids.heads.reserve_exact(buckets + 1);
+        for (at, word) in ids.words.iter().enumerate() {
+            let bucket = (((word >> 16) - first) >> ids.bucket_bits) as usize;
+            while ids.heads.len() <= bucket {
+                ids.heads.push(at as u32);
+            }
+        }
+        ids.heads.push(ids.words.len() as u32);
+        ids
     }
 
     /// The words of every chunk, by id, with the sets of an id joined. The
@@ -981,7 +1018,7 @@ impl IdMasks {
             }
         }
         words.truncate(kept);
-        Ok(Self { words, masks })
+        Ok(Self::new(words, masks))
     }
 
     /// `ids`, in order and each once, with the sets `numbers`, made in the
@@ -992,10 +1029,7 @@ impl IdMasks {
             .enumerate()
             .map(|(at, id)| Self::word(id, numbers[at].load(Relaxed)))
             .collect::<Result<_, _>>()?;
-        Ok(Self {
-            words,
-            masks: table.masks(),
-        })
+        Ok(Self::new(words, table.masks()))
     }
 
     fn len(&self) -> usize {
@@ -1004,7 +1038,7 @@ impl IdMasks {
 
     /// The bytes it holds.
     fn bytes(&self) -> u64 {
-        (self.words.len() * 8 + self.masks.len() * 8) as u64
+        (self.words.len() * 8 + self.masks.len() * 8 + self.heads.len() * 4) as u64
     }
 
     /// Every shard of every id.
@@ -1021,7 +1055,18 @@ impl IdMasks {
 
     /// The first position whose id is `id` or more.
     fn position(&self, id: i64) -> usize {
-        self.words.partition_point(|word| Self::id(*word) < id)
+        let (Some(first), true) = (self.words.first(), self.heads.len() > 1) else {
+            return self.words.partition_point(|word| Self::id(*word) < id);
+        };
+        let Ok(offset) = u64::try_from(id - Self::id(*first)) else {
+            return 0;
+        };
+        let bucket = usize::try_from(offset >> self.bucket_bits).unwrap_or(usize::MAX);
+        if bucket >= self.heads.len() - 1 {
+            return self.words.len();
+        }
+        let (low, high) = (self.heads[bucket] as usize, self.heads[bucket + 1] as usize);
+        low + self.words[low..high].partition_point(|word| Self::id(*word) < id)
     }
 
     /// The shards of `id`, from its first position.
@@ -3926,6 +3971,31 @@ mod tests {
         .unwrap();
         assert!(sum > 0 && most > 0, "the pass read the mapping");
         assert_eq!(mapped_kib(), 0);
+    }
+
+    #[test]
+    fn an_id_is_found_where_a_search_of_all_the_ids_finds_it() {
+        let lists: [Vec<i64>; 6] = [
+            vec![],
+            vec![7],
+            vec![-9, -8, 0, 1, 2, 3],
+            (0..500).collect(),
+            (0..500).map(|i| i * i * i).collect(),
+            (0..40).chain(1_000_000..1_000_040).collect(),
+        ];
+        for list in lists {
+            let words = list.iter().map(|id| IdMasks::word(*id, 0).unwrap());
+            let ids = IdMasks::new(words.collect(), vec![1]);
+            let near = list.iter().flat_map(|id| [id - 1, *id, id + 1]);
+            for id in near.chain([-ID_BIAS, i64::from(i32::MIN), 0, ID_BIAS - 1]) {
+                assert_eq!(
+                    ids.position(id),
+                    list.partition_point(|item| *item < id),
+                    "{id} in {list:?}"
+                );
+                assert_eq!(ids.get(id) == 1, list.contains(&id));
+            }
+        }
     }
 
     #[test]
