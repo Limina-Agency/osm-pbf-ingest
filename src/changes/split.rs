@@ -1377,8 +1377,8 @@ impl Input<'_> {
 /// A page fault maps the cached pages around it too, up to a whole large
 /// folio. Dropping each window as its worker finished left behind what a
 /// neighbour's faults mapped of it afterwards, some 50 KiB a window, for the
-/// rest of the split (Europe: 1.3 GiB at the peak, in the first pass, when
-/// memory was free enough that the kernel took none of it back). So pages
+/// rest of the split (Europe: 0.9 to 1.3 GiB at the peak, which with an
+/// index is in the first pass). So pages
 /// go a stretch at a time once every window up to its end is done, and each
 /// stretch starts [`RELEASE_OVERLAP`] before the last one's end.
 struct Release<'i, 'm> {

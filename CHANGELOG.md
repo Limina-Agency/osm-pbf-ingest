@@ -24,8 +24,8 @@
 
 - The splitter leaves none of the input mapped behind the blobs it has read.
   Page faults of a neighbouring window mapped pages of a finished one again,
-  and they stayed mapped for the rest of the split: 1.3 GiB of the peak
-  resident memory of a Europe split with an index.
+  and they stayed mapped for the rest of the split. Europe into 64 shards
+  with an index: peak resident memory 4.0 to 3.2 GiB, same time.
 
 ### Locating more nodes than fit in memory
 
