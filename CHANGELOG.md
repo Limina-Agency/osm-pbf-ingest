@@ -42,6 +42,14 @@
   page cache between its two passes over them, as far as they fit, and drops
   the nodes and the shards from it.
 
+- The nodes of many ways are looked up together, and a relation's members
+  among a few ids rather than all of them (Europe: 219 and 253 CPU seconds in
+  those two passes on two machines, from 286 and 302).
+
+- With all of this, Europe into 64 shards takes 5.5 to 6 minutes on a
+  4-core GitHub runner with an EPYC 9V45, where it took 9, and reads 44 GiB
+  from the disk and writes 37, where it read 93 and wrote 50. The shards are byte-identical.
+
 - New build profile `dist` (`cargo build --profile dist`): 8% less CPU for the
   splitter.
 
