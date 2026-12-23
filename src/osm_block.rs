@@ -400,6 +400,17 @@ pub(crate) struct PlainWay<'a> {
     refs: &'a [u8],
 }
 
+/// The node IDs of a way's packed `refs`, into `node_ids`.
+pub(crate) fn decode_refs(refs: &[u8], node_ids: &mut Vec<i64>) -> Result<(), String> {
+    node_ids.clear();
+    let mut id = 0i64;
+    for delta in Packed::new(refs) {
+        id = id.wrapping_add(wire::zigzag(delta?));
+        node_ids.push(id);
+    }
+    Ok(())
+}
+
 impl<'a> PlainWay<'a> {
     /// The ways of `group` when it holds only ways, each plainly encoded;
     /// `None` when it holds anything else or a way is encoded otherwise
@@ -453,13 +464,12 @@ impl<'a> PlainWay<'a> {
 
     /// The way's node IDs, decoded into `node_ids`.
     pub(crate) fn node_ids(&self, node_ids: &mut Vec<i64>) -> Result<(), String> {
-        node_ids.clear();
-        let mut id = 0i64;
-        for delta in Packed::new(self.refs) {
-            id = id.wrapping_add(wire::zigzag(delta?));
-            node_ids.push(id);
-        }
-        Ok(())
+        decode_refs(self.refs, node_ids)
+    }
+
+    /// The way's node IDs as they are in the file: packed deltas.
+    pub(crate) fn refs(&self) -> &'a [u8] {
+        self.refs
     }
 
     /// The way, normalized, with the owned `tags` built from its

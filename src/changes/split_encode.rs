@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 use std::io::Write;
 
 #[inline]
-fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         buf.push(value as u8 | 0x80);
         value >>= 7;
@@ -40,7 +40,7 @@ fn varint_len(value: u64) -> usize {
 }
 
 #[inline]
-fn zigzag(value: i64) -> u64 {
+pub(crate) fn zigzag(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
 

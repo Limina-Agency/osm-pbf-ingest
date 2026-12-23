@@ -11,19 +11,19 @@
 //! The split never builds a node store. It reads the file in these passes,
 //! each over only the blobs holding the object type it needs:
 //!
-//! 1. relations: which ways and nodes complete an area relation;
-//! 2. nodes: a run-length map from node id to shard (consecutive ids mostly
-//!    sit in one place, so the runs are few);
-//! 3. ways: the shards each way touches, and so each area relation's shards;
-//! 4. ways again: each way written to its shards, recording the nodes a
-//!    shard needs from outside its box;
-//! 5. nodes again: each node written to its own shard and the shards that
+//! 1. nodes and relations: a run-length map from node id to shard
+//!    (consecutive ids mostly sit in one place, so the runs are few); which
+//!    ways and nodes complete an area relation;
+//! 2. ways: the shards each way touches, and so each area relation's shards
+//!    and the nodes a shard needs from outside its box;
+//! 3. nodes again: each node written to its own shard and the shards that
 //!    need it;
-//! 6. relations again: each relation written to the shards of its members.
+//! 4. ways again: each written to its shards;
+//! 5. relations again: each written to the shards of its members.
 //!
-//! Every shard file is sorted by type then id: the ways go to a temporary
-//! file per shard, the nodes straight into the shard files, then the ways
-//! are appended (copied by the kernel) and the relations written after them.
+//! Every shard file is sorted by type then id, and since all that a pass
+//! needs to know is known before the first write, the nodes, the ways and
+//! the relations go straight into the shard files, one after the other.
 //! Shard blocks are encoded straight from the input blocks
 //! ([`split_encode`](super::split_encode)), never as owned objects.
 
@@ -32,7 +32,7 @@ use crate::RelationMemberType;
 use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
 use crate::index_file::PreparedIndex;
 use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
-use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, for_each_node};
+use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, decode_refs, for_each_node};
 use crate::pbf_writer::{BLOB_TYPE_HEADER, Header, encode_header, frame_blob};
 use crate::tags::{Repeat, TagsRef};
 use buffa::Message as _;
@@ -838,6 +838,10 @@ impl SetTable {
         Ok(number)
     }
 
+    fn mask(&self, number: u16) -> u64 {
+        self.sets.lock().expect("shard sets").1[usize::from(number)]
+    }
+
     fn masks(&self) -> Vec<u64> {
         self.sets.lock().expect("shard sets").1.clone()
     }
@@ -875,7 +879,7 @@ impl IdMasks {
         for chunk in chunks {
             words.extend_from_slice(&chunk);
         }
-        words.sort_unstable();
+        words.par_sort_unstable();
         let mut masks = table.masks();
         let mut kept = 0usize;
         for at in 0..words.len() {
@@ -897,16 +901,14 @@ impl IdMasks {
         Ok(Self { words, masks })
     }
 
-    /// `words`, ids in order and each once, given the set `numbers[i]`
-    /// instead of their own, in their own room.
-    fn in_place(
-        mut words: Vec<u64>,
-        numbers: &[AtomicU16],
-        table: &SetTable,
-    ) -> Result<Self, String> {
-        for (word, number) in words.iter_mut().zip(numbers) {
-            *word = Self::word(Self::id(*word), number.load(Relaxed))?;
-        }
+    /// `ids`, in order and each once, with the sets `numbers`, made in the
+    /// list's own room.
+    fn in_place(ids: Vec<i64>, numbers: &[AtomicU16], table: &SetTable) -> Result<Self, String> {
+        let words = ids
+            .into_iter()
+            .enumerate()
+            .map(|(at, id)| Self::word(id, numbers[at].load(Relaxed)))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             words,
             masks: table.masks(),
@@ -949,6 +951,193 @@ impl IdMasks {
 
     fn get(&self, id: i64) -> u64 {
         self.mask_from(self.position(id), id)
+    }
+}
+
+/// Adds `mask` to the set numbered in `slot`.
+fn join_set(
+    slot: &AtomicU16,
+    mask: u64,
+    table: &SetTable,
+    cache: &mut HashMap<u64, u16>,
+) -> Result<(), String> {
+    let number = table.number_cached(cache, mask)?;
+    let empty = table.number_cached(cache, 0)?;
+    let Err(mut current) = slot.compare_exchange(empty, number, Relaxed, Relaxed) else {
+        return Ok(());
+    };
+    while current != number {
+        let joined = table.mask(current) | mask;
+        let joined = table.number_cached(cache, joined)?;
+        match slot.compare_exchange(current, joined, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(now) => current = now,
+        }
+    }
+    Ok(())
+}
+
+/// Adds the nodes of a way that goes to the shards `mask` to `needs`: each
+/// with those of the shards it is not in itself.
+fn push_needs(
+    node_ids: &[i64],
+    node_shards: &[Option<u16>],
+    mask: u64,
+    table: &SetTable,
+    cache: &mut HashMap<u64, u16>,
+    needs: &mut Vec<u64>,
+) -> Result<(), String> {
+    for (id, shard) in node_ids.iter().zip(node_shards) {
+        let foreign = shard.map_or(0, |shard| mask & !bit(shard));
+        if foreign != 0 {
+            needs.push(IdMasks::word(*id, table.number_cached(cache, foreign)?)?);
+        }
+    }
+    Ok(())
+}
+
+/// The shard sets of a window's ways in file order, by number: runs of ways
+/// in one set, as ways of nearby ids mostly lie in one shard.
+#[derive(Default)]
+struct SetRuns {
+    runs: Vec<(u16, u16)>,
+}
+
+impl SetRuns {
+    #[inline]
+    fn push(&mut self, number: u16) {
+        match self.runs.last_mut() {
+            Some((last, count)) if *last == number && *count < u16::MAX => *count += 1,
+            _ => self.runs.push((number, 1)),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        self.runs
+            .iter()
+            .flat_map(|(number, count)| std::iter::repeat_n(*number, usize::from(*count)))
+    }
+
+    fn bytes(&self) -> u64 {
+        size_of_val(&self.runs[..]) as u64
+    }
+}
+
+/// Area relation member ways kept with their refs from the first way pass:
+/// each the id's difference from the one before, the number of the set of
+/// shards it touches, and its refs as in the input.
+#[derive(Default)]
+struct KeptWays {
+    bytes: Vec<u8>,
+    last: i64,
+}
+
+impl KeptWays {
+    fn push(&mut self, id: i64, set: u16, refs: &[u8]) {
+        let out = &mut self.bytes;
+        split_encode::put_varint(out, split_encode::zigzag(id.wrapping_sub(self.last)));
+        split_encode::put_varint(out, u64::from(set));
+        split_encode::put_varint(out, refs.len() as u64);
+        out.extend_from_slice(refs);
+        self.last = id;
+    }
+
+    /// Calls `each` with every way of `bytes`.
+    fn read(
+        bytes: &[u8],
+        mut each: impl FnMut(i64, u16, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (mut at, mut id) = (0usize, 0i64);
+        while at < bytes.len() {
+            let mut next = || {
+                crate::wire::varint(bytes, &mut at).ok_or("a member way kept on disk is damaged")
+            };
+            id = id.wrapping_add(crate::wire::zigzag(next()?));
+            let (set, len) = (next()? as u16, next()? as usize);
+            let refs = bytes
+                .get(at..at + len)
+                .ok_or("a member way kept on disk is damaged")?;
+            at += len;
+            each(id, set, refs)?;
+        }
+        Ok(())
+    }
+}
+
+/// A file of what the windows of a pass keep for later, removed when
+/// dropped.
+struct Spill {
+    file: BufWriter<File>,
+    path: PathBuf,
+    /// Each window's length.
+    windows: Vec<usize>,
+}
+
+impl Spill {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self {
+            file: BufWriter::with_capacity(SECTION_BUFFER, file),
+            path,
+            windows: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, window: &[u8]) -> Result<(), String> {
+        self.windows.push(window.len());
+        self.file
+            .write_all(window)
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+
+    fn bytes(&self) -> u64 {
+        self.windows.iter().map(|len| *len as u64).sum()
+    }
+
+    /// `work` on every window, on the rayon threads; the results in order.
+    fn read<T: Send>(
+        mut self,
+        work: impl Fn(&[u8]) -> Result<T, String> + Sync,
+    ) -> Result<Vec<T>, String> {
+        let fail = |error: std::io::Error| format!("{}: {error}", self.path.display());
+        self.file.flush().map_err(fail)?;
+        let mut end = 0u64;
+        let spans: Vec<(u64, usize)> = self
+            .windows
+            .iter()
+            .map(|len| {
+                let start = end;
+                end += *len as u64;
+                (start, *len)
+            })
+            .collect();
+        let file = self.file.get_ref();
+        spans
+            .par_iter()
+            .map_init(Vec::new, |buffer, (start, len)| {
+                buffer.resize(*len, 0);
+                let mut got = 0usize;
+                while got < *len {
+                    match read_at(file, &mut buffer[got..], start + got as u64).map_err(fail)? {
+                        0 => return Err(format!("{}: cut short", self.path.display())),
+                        read => got += read,
+                    }
+                }
+                work(buffer)
+            })
+            .collect()
+    }
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -1187,6 +1376,42 @@ impl<'b, 'a> WayRef<'b, 'a> {
             }
             Self::Plain(way) => way.node_ids(node_ids),
         }
+    }
+
+    /// The way's node refs as a packed list, its `node_ids` being decoded.
+    fn refs<'r>(&self, node_ids: &[i64], encoded: &'r mut Vec<u8>) -> &'r [u8]
+    where
+        'a: 'r,
+    {
+        match self {
+            Self::View(_) => {
+                split_encode::encode_refs(node_ids, encoded);
+                encoded
+            }
+            Self::Plain(way) => way.refs(),
+        }
+    }
+
+    /// The way's node refs as [`split_encode::encode_refs`] encodes them:
+    /// the input's own bytes, unless a number in them takes more bytes than
+    /// it needs.
+    fn encoded_refs<'r>(
+        &self,
+        block: &Block<'a>,
+        node_ids: &mut Vec<i64>,
+        encoded: &'r mut Vec<u8>,
+    ) -> Result<&'r [u8], String>
+    where
+        'a: 'r,
+    {
+        if let Self::Plain(way) = self
+            && crate::wire::shortest_varints(way.refs())
+        {
+            return Ok(way.refs());
+        }
+        self.node_ids(block, node_ids)?;
+        split_encode::encode_refs(node_ids, encoded);
+        Ok(encoded)
     }
 
     fn tags<'s>(&self, block: &'s Block<'a>, pairs: &mut Vec<TagPair<'s>>) -> Result<(), String> {
@@ -1734,8 +1959,7 @@ fn relation_members<'s>(
 type ShardFrames = Vec<Vec<Vec<u8>>>;
 
 /// Each shard file's write buffer. Frames are written whole, a block's
-/// worth or less, so a small buffer costs no more writes; two sections are
-/// open at once while the relations are written, 64 files each.
+/// worth or less, so a small buffer costs no more writes.
 const SECTION_BUFFER: usize = 256 << 10;
 
 /// One file per shard, buffered.
@@ -1762,34 +1986,6 @@ impl Section {
                     .write_all(&frame)
                     .map_err(|error| error.to_string())?;
             }
-        }
-        Ok(())
-    }
-
-    /// Appends `paths[shard]` to each shard's file and removes it.
-    ///
-    /// Read in long requests through a buffer rather than copied by the
-    /// kernel (`copy_file_range`): the kernel's copy reads the source a
-    /// readaround (128 KiB) at a time, and the source, written two passes
-    /// earlier, is mostly out of the page cache again by now (Germany on a
-    /// disk capped at 1000 operations a second: a join of 19 s).
-    fn append_all(&mut self, paths: &[PathBuf]) -> Result<(), String> {
-        let mut buffer = vec![0u8; READ_AHEAD_CHUNK as usize];
-        for (file, path) in self.files.iter_mut().zip(paths) {
-            file.flush().map_err(|error| error.to_string())?;
-            let mut source =
-                File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            loop {
-                let read = std::io::Read::read(&mut source, &mut buffer)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                if read == 0 {
-                    break;
-                }
-                file.get_mut()
-                    .write_all(&buffer[..read])
-                    .map_err(|error| error.to_string())?;
-            }
-            std::fs::remove_file(path).map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -2135,11 +2331,11 @@ fn split(
     }
     let node_map = node_map.finish();
     let mut area_ways = area_ways.into_vec();
-    area_ways.sort_unstable();
+    area_ways.par_sort_unstable();
     let mut area_nodes = area_nodes.into_vec();
     area_nodes.sort_unstable();
     let mut member_ways = member_ways.into_vec();
-    member_ways.sort_unstable();
+    member_ways.par_sort_unstable();
     member_ways.dedup();
     let relation_ids = relation_ids.into_vec();
     let relation_area = relation_area.into_vec();
@@ -2149,58 +2345,116 @@ fn split(
     report.node_runs = node_map.runs;
     lap(&mut report, "nodes and relations: map");
 
-    // Pass 3: ways. Each area relation's shards, from its member ways'.
+    // Pass 2: ways. The shards each way touches, and so each area relation's
+    // shards; and the nodes each shard needs from other shards for its ways.
+    // The ways an area relation's shards must have to complete it are known
+    // only once all the ways are seen, so the member ways' refs are kept in
+    // a file for the needs of those.
     progress("ways: shards");
     let mut relation_masks = vec![0u64; relation_ids.len()];
-    let area_ways_owned = area_ways;
-    let area_ways = &area_ways_owned;
+    let set_table = SetTable::new();
+    let empty_set = set_table.number(0)?;
     let node_map = &node_map;
+    let mut need_chunks: Vec<Vec<u64>> = Vec::new();
+    // Each relation member way's shards, as a set number by its place in
+    // `member_ways`: written straight into place by the windows, rather
+    // than gathered as words of their own (Europe: 96 MiB, not 384).
+    let member_numbers: Vec<AtomicU16> = (0..member_ways.len())
+        .map(|_| AtomicU16::new(empty_set))
+        .collect();
+    // The shards each window's ways touch, in file order.
+    let mut way_sets: Vec<SetRuns> = Vec::new();
+    let mut kept_refs = Spill::create(dir.join(".member-way-refs"))?;
+    struct TouchedWindow {
+        /// Area relations, and the shards of a member way of each.
+        areas: Vec<(u32, u64)>,
+        sets: SetRuns,
+        needs: Vec<u64>,
+        kept: KeptWays,
+        ways: u64,
+        crossing: u64,
+    }
     for_windows(
         &way_blobs,
         WINDOW,
         &input,
         |_, window| {
-            let mut out: Vec<(u32, u64)> = Vec::new();
-            let mut ways = 0u64;
+            let mut out = TouchedWindow {
+                areas: Vec::new(),
+                sets: SetRuns::default(),
+                needs: Vec::new(),
+                kept: KeptWays::default(),
+                ways: 0,
+                crossing: 0,
+            };
             let mut node_ids = Vec::new();
             let mut node_shards = Vec::new();
+            let mut set_cache: HashMap<u64, u16> = HashMap::default();
             let mut inflater = flate2::Decompress::new(true);
-            let mut area_at = 0usize;
+            let (mut member_at, mut area_at) = (0usize, 0usize);
             let mut buffer = BlockBuffer::new();
+            let mut refs = Vec::new();
             for location in window {
                 let bytes = buffer.read(map, location, &mut inflater)?;
                 let block = Block::decode_with(bytes, Decoding::Wire)?;
                 for way in ways_of(&block) {
-                    ways += 1;
-                    // Only area relation member ways matter here; the
-                    // write pass counts the ways that cross.
+                    out.ways += 1;
                     let id = way.id();
-                    let first = seek(area_ways, &mut area_at, id, |w| MemberOf::way(*w));
-                    if area_ways.get(first).is_none_or(|w| MemberOf::way(*w) != id) {
-                        continue;
-                    }
                     way.node_ids(&block, &mut node_ids)?;
                     node_map.get_many(&node_ids, &mut node_shards);
-                    let mask = node_shards
+                    let touched = node_shards
                         .iter()
                         .flatten()
                         .fold(0u64, |mask, shard| mask | bit(*shard));
+                    let number = set_table.number_cached(&mut set_cache, touched)?;
+                    out.sets.push(number);
+                    if touched & touched.wrapping_sub(1) != 0 {
+                        out.crossing += 1;
+                        push_needs(
+                            &node_ids,
+                            &node_shards,
+                            touched,
+                            &set_table,
+                            &mut set_cache,
+                            &mut out.needs,
+                        )?;
+                    }
+                    let position = seek(&member_ways, &mut member_at, id, |way| *way);
+                    if member_ways.get(position) != Some(&id) {
+                        continue;
+                    }
+                    join_set(
+                        &member_numbers[position],
+                        touched,
+                        &set_table,
+                        &mut set_cache,
+                    )?;
+                    let first = seek(&area_ways, &mut area_at, id, |w| MemberOf::way(*w));
+                    let mut in_area = false;
                     for word in area_ways[first..]
                         .iter()
                         .take_while(|w| MemberOf::way(**w) == id)
                     {
-                        out.push((MemberOf::relation(*word), mask));
+                        in_area = true;
+                        out.areas.push((MemberOf::relation(*word), touched));
+                    }
+                    if in_area {
+                        out.kept.push(id, number, way.refs(&node_ids, &mut refs));
                     }
                 }
             }
-            Ok((out, ways))
+            out.sets.runs.shrink_to_fit();
+            Ok(out)
         },
-        |(out, ways)| {
-            report.ways += ways;
-            for (relation, mask) in out {
+        |out| {
+            report.ways += out.ways;
+            report.ways_crossing += out.crossing;
+            for (relation, mask) in out.areas {
                 relation_masks[relation as usize] |= mask;
             }
-            Ok(())
+            way_sets.push(out.sets);
+            need_chunks.push(out.needs);
+            kept_refs.push(&out.kept.bytes)
         },
     )?;
     report.area_relations_crossing = relation_masks
@@ -2210,197 +2464,64 @@ fn split(
         .count() as u64;
     lap(&mut report, "ways: shards");
 
-    // The relation member ways, each a word with the set of shards its
-    // area relations span (empty for a way in none): one list for the ways
-    // write to look a way up in, where it searched two, and the area
-    // relation member ways (Europe: 630 MiB) let go before it.
-    let set_table = SetTable::new();
-    let area_way_count = area_ways_owned.len();
-    let member_way_count = member_ways.len();
-    {
-        let mut cache: HashMap<u64, u16> = HashMap::default();
-        let mut next = 0usize;
-        for slot in member_ways.iter_mut() {
-            let id = *slot;
-            while area_ways_owned
-                .get(next)
-                .is_some_and(|w| MemberOf::way(*w) < id)
-            {
-                next += 1;
-            }
-            let mut completes = 0u64;
-            while let Some(word) = area_ways_owned
-                .get(next)
-                .filter(|w| MemberOf::way(**w) == id)
-            {
-                completes |= relation_masks[MemberOf::relation(*word) as usize];
-                next += 1;
-            }
-            let number = set_table.number_cached(&mut cache, completes)?;
-            // The word's bits, in the list's own room.
-            *slot = IdMasks::word(id, number)? as i64;
-        }
-    }
-    drop(area_ways_owned);
-    let member_words: Vec<u64> = member_ways.into_iter().map(|word| word as u64).collect();
-    let completions = set_table.masks();
-
-    // Pass 4: ways again, written. Records the nodes each shard needs from
-    // other shards and the shards of every relation member way.
-    progress("ways: write");
-    let mut ways_section = Section::create(
-        (0..shards)
-            .map(|shard| dir.join(format!(".shard-{shard:02}.ways")))
-            .collect(),
-    )?;
-    let mut need_chunks: Vec<Vec<u64>> = Vec::new();
-    // Each relation member way's shards, as a set number by its place in
-    // `member_words`: written straight into place by the windows, rather
-    // than gathered as words of their own (Europe: 96 MiB, not 384).
-    let empty_set = set_table.number(0)?;
-    let member_numbers: Vec<AtomicU16> = (0..member_words.len())
-        .map(|_| AtomicU16::new(empty_set))
-        .collect();
-    let member_numbers_ref = &member_numbers;
-    let set_table_ref = &set_table;
-    let member_words_ref = &member_words;
-    let completions_ref = &completions;
-    // The last pass over the way blobs.
-    consume.keep(&[&node_blobs, &relation_blobs]);
-    let mut consumed = way_blobs.chunks(WINDOW);
-    struct WaysWindow {
-        frames: ShardFrames,
-        needs: Vec<u64>,
-        written: Vec<u64>,
-        extra: u64,
-        for_relations: u64,
-        crossing: u64,
-    }
-    for_windows(
-        &way_blobs,
-        WINDOW,
-        &input,
-        |_, window| {
-            let bytes = inflate_window(map, window)?;
-            let blocks = bytes
+    // The member ways that go to more shards than they touch, to complete
+    // an area relation: each a word with the shards of its area relations.
+    // Their nodes are needed in all of them.
+    progress("ways: relation needs");
+    let kept_bytes = kept_refs.bytes();
+    let touched_sets = set_table.masks();
+    let completed = kept_refs.read(|kept| {
+        let mut set_cache: HashMap<u64, u16> = HashMap::default();
+        let (mut member_at, mut area_at) = (0usize, 0usize);
+        let mut node_ids = Vec::new();
+        let mut node_shards = Vec::new();
+        let mut words = Vec::new();
+        let mut needs = Vec::new();
+        KeptWays::read(kept, |id, set, refs| {
+            let touched = touched_sets[usize::from(set)];
+            let first = seek(&area_ways, &mut area_at, id, |w| MemberOf::way(*w));
+            let completes = area_ways[first..]
                 .iter()
-                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::Wire))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut framer = Framer::new(compression);
-            let mut encoders: Vec<ShardEncoder<'_>> =
-                (0..shards).map(|_| ShardEncoder::new(Kind::Ways)).collect();
-            let mut out = WaysWindow {
-                frames: Vec::new(),
-                needs: Vec::new(),
-                written: vec![0; shards],
-                extra: 0,
-                for_relations: 0,
-                crossing: 0,
-            };
-            let mut node_ids: Vec<i64> = Vec::new();
-            let mut node_shards: Vec<Option<u16>> = Vec::new();
-            let mut set_cache: HashMap<u64, u16> = HashMap::default();
-            let mut pairs = Vec::new();
-            let mut tags = Vec::new();
-            let mut refs = Vec::new();
-            let mut member_at = 0usize;
-            for block in &blocks {
-                for way in ways_of(block) {
-                    let way_id = way.id();
-                    way.node_ids(block, &mut node_ids)?;
-                    node_map.get_many(&node_ids, &mut node_shards);
-                    let touched = node_shards
-                        .iter()
-                        .flatten()
-                        .fold(0u64, |mask, shard| mask | bit(*shard));
-                    let position = seek(member_words_ref, &mut member_at, way_id, |w| {
-                        IdMasks::id(*w)
-                    });
-                    let member = member_words_ref
-                        .get(position)
-                        .filter(|word| IdMasks::id(**word) == way_id);
-                    let completes =
-                        member.map_or(0, |word| completions_ref[(word & 0xFFFF) as usize]);
-                    if touched.count_ones() > 1 {
-                        out.crossing += 1;
-                    }
-                    let mask = touched | completes;
-                    if mask == 0 {
-                        continue;
-                    }
-                    out.extra += u64::from(mask.count_ones() - 1);
-                    out.for_relations += u64::from((completes & !touched).count_ones());
-                    for (id, shard) in node_ids.iter().zip(&node_shards) {
-                        let foreign = match shard {
-                            Some(shard) => mask & !bit(*shard),
-                            None => 0,
-                        };
-                        if foreign != 0 {
-                            let number = set_table_ref.number_cached(&mut set_cache, foreign)?;
-                            out.needs.push(IdMasks::word(*id, number)?);
-                        }
-                    }
-                    if member.is_some() {
-                        let number = set_table_ref.number_cached(&mut set_cache, mask)?;
-                        let slot = &member_numbers_ref[position];
-                        if let Err(mut current) =
-                            slot.compare_exchange(empty_set, number, Relaxed, Relaxed)
-                        {
-                            // The way came before (a file holding it twice):
-                            // its shards are joined.
-                            loop {
-                                let masks = set_table_ref.masks();
-                                let joined = set_table_ref.number_cached(
-                                    &mut set_cache,
-                                    masks[usize::from(current)] | mask,
-                                )?;
-                                match slot.compare_exchange(current, joined, Relaxed, Relaxed) {
-                                    Ok(_) => break,
-                                    Err(now) => current = now,
-                                }
-                            }
-                        }
-                    }
-                    for shard in each(mask) {
-                        out.written[shard] += 1;
-                    }
-                    if options.dry_run {
-                        continue;
-                    }
-                    way.tags(block, &mut pairs)?;
-                    split_encode::normalize_tags(&pairs, Repeat::FirstWins, &mut tags);
-                    split_encode::encode_refs(&node_ids, &mut refs);
-                    for shard in each(mask) {
-                        encoders[shard].way(&mut framer, way_id, &tags, &refs)?;
-                    }
-                }
+                .take_while(|w| MemberOf::way(**w) == id)
+                .fold(0u64, |mask, word| {
+                    mask | relation_masks[MemberOf::relation(*word) as usize]
+                });
+            if completes & !touched == 0 {
+                return Ok(());
             }
-            out.frames = encoders
-                .iter_mut()
-                .map(|encoder| encoder.finish(&mut framer))
-                .collect::<Result<_, _>>()?;
-            Ok(out)
-        },
-        |out| {
-            ways_section.write(out.frames)?;
-            consume.window(consumed.next().unwrap_or_default());
-            need_chunks.push(out.needs);
-            for (shard, written) in out.written.iter().enumerate() {
-                report.shards[shard].ways += written;
-            }
-            report.way_copies_extra += out.extra;
-            report.way_copies_for_relations += out.for_relations;
-            report.ways_crossing += out.crossing;
-            Ok(())
-        },
-    )?;
-    let ways_paths: Vec<PathBuf> = ways_section
-        .finish()?
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
-    // The relation member ways are not looked at again.
-    let member_way_masks = IdMasks::in_place(member_words, &member_numbers, &set_table)?;
+            let number = set_table.number_cached(&mut set_cache, completes)?;
+            words.push(IdMasks::word(id, number)?);
+            let position = seek(&member_ways, &mut member_at, id, |way| *way);
+            join_set(
+                &member_numbers[position],
+                completes,
+                &set_table,
+                &mut set_cache,
+            )?;
+            decode_refs(refs, &mut node_ids)?;
+            node_map.get_many(&node_ids, &mut node_shards);
+            push_needs(
+                &node_ids,
+                &node_shards,
+                touched | completes,
+                &set_table,
+                &mut set_cache,
+                &mut needs,
+            )
+        })?;
+        Ok((words, needs))
+    })?;
+    let area_way_count = area_ways.len();
+    drop(area_ways);
+    let mut completed_words = Vec::new();
+    for (words, needs) in completed {
+        completed_words.extend(words);
+        need_chunks.push(needs);
+    }
+    completed_words.sort_unstable();
+    completed_words.dedup();
+    let member_way_count = member_ways.len();
+    let member_way_masks = IdMasks::in_place(member_ways, &member_numbers, &set_table)?;
     let member_numbers_bytes = (member_numbers.len() * 2) as u64;
     drop(member_numbers);
     // Area relation member nodes go to every shard of the relation.
@@ -2413,8 +2534,7 @@ fn split(
     }
     need_chunks.push(area_node_needs);
     let needs = IdMasks::from_chunks(need_chunks, &set_table)?;
-    consume.flush();
-    lap(&mut report, "ways: write");
+    let set_masks = set_table.masks();
     {
         let size = |len: usize, each: usize| (len * each) as u64;
         report.held = vec![
@@ -2431,116 +2551,208 @@ fn split(
                 "relation ids, index and shards".into(),
                 size(relation_ids.len(), 8 + 1 + 8 + 16),
             ),
+            (
+                "way shards".into(),
+                way_sets.iter().map(SetRuns::bytes).sum(),
+            ),
+            (
+                "ways completing relations".into(),
+                size(completed_words.len(), 8),
+            ),
+            ("area relation member way refs, on disk".into(), kept_bytes),
         ];
     }
-    if options.dry_run {
-        report.node_copies_extra = needs.pairs();
-        for path in ways_paths {
-            let _ = std::fs::remove_file(path);
+    lap(&mut report, "ways: relation needs");
+
+    // Pass 3: nodes again, written to their shard and the shards needing
+    // them, after the shard files' headers. A dry run writes nothing.
+    let mut shard_files = None;
+    if !options.dry_run {
+        progress("nodes: write");
+        let mut files = Section::create(
+            (0..shards)
+                .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
+                .collect(),
+        )?;
+        for (shard, area) in boxes.iter().enumerate() {
+            let header = shard_header(index.header(), Some(*area));
+            let blob = Blob {
+                raw_size: None,
+                data: Some(BlobData::Raw(encode_header(&header))),
+            };
+            files.files[shard]
+                .write_all(&frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))
+                .map_err(|error| error.to_string())?;
         }
-        return Ok(report);
+        let needs_ref = &needs;
+        // The last pass over the node blobs.
+        consume.keep(&[&way_blobs, &relation_blobs]);
+        let mut consumed = node_blobs.chunks(WINDOW);
+        for_windows(
+            &node_blobs,
+            WINDOW,
+            &input,
+            |_, window| {
+                let bytes = inflate_window(map, window)?;
+                // The nodes write wants no ways (an unsorted file's node blobs
+                // may hold some).
+                let blocks = bytes
+                    .iter()
+                    .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::WireWithoutWays))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut framer = Framer::new(compression);
+                let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
+                    .map(|_| ShardEncoder::new(Kind::Nodes))
+                    .collect();
+                let mut own = vec![0u64; shards];
+                let mut foreign = vec![0u64; shards];
+                let mut at: Option<usize> = None;
+                let mut pairs = Vec::new();
+                let mut tags = Vec::new();
+                let mut near = NearLocator::new(locator);
+                for block in &blocks {
+                    for group in block.each_group() {
+                        for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
+                            let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
+                            let mut position =
+                                *at.get_or_insert_with(|| needs_ref.position(node.id));
+                            while position < needs_ref.len() && needs_ref.id_at(position) < node.id
+                            {
+                                position += 1;
+                            }
+                            at = Some(position);
+                            let need = needs_ref.mask_from(position, node.id) & !bit(shard);
+                            own[usize::from(shard)] += 1;
+                            split_encode::normalize_tags(pairs, repeat, &mut tags);
+                            let (id, lat, lon) = (node.id, node.decimicro_lat, node.decimicro_lon);
+                            for other in each(need) {
+                                foreign[other] += 1;
+                                encoders[other].node(&mut framer, id, lat, lon, &tags)?;
+                            }
+                            encoders[usize::from(shard)].node(&mut framer, id, lat, lon, &tags)
+                        })?;
+                    }
+                }
+                let frames = encoders
+                    .iter_mut()
+                    .map(|encoder| encoder.finish(&mut framer))
+                    .collect::<Result<ShardFrames, _>>()?;
+                Ok((frames, own, foreign))
+            },
+            |(frames, own, foreign)| {
+                files.write(frames)?;
+                consume.window(consumed.next().unwrap_or_default());
+                for shard in 0..shards {
+                    report.shards[shard].nodes_own += own[shard];
+                    report.shards[shard].nodes_foreign += foreign[shard];
+                    report.node_copies_extra += foreign[shard];
+                }
+                Ok(())
+            },
+        )?;
+        consume.flush();
+        lap(&mut report, "nodes: write");
+        shard_files = Some(files);
     }
 
-    // Pass 5: nodes again, written to their shard and the shards needing
-    // them, straight into the shard files after their headers.
-    progress("nodes: write");
-    let mut shard_files = Section::create(
-        (0..shards)
-            .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
-            .collect(),
-    )?;
-    for (shard, area) in boxes.iter().enumerate() {
-        let header = shard_header(index.header(), Some(*area));
-        let blob = Blob {
-            raw_size: None,
-            data: Some(BlobData::Raw(encode_header(&header))),
-        };
-        shard_files.files[shard]
-            .write_all(&frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))
-            .map_err(|error| error.to_string())?;
-    }
-    let needs_ref = &needs;
-    // The last pass over the node blobs.
+    // Pass 4: ways again, written after the nodes.
+    progress("ways: write");
+    // The last pass over the way blobs.
     consume.keep(&[&relation_blobs]);
-    let mut consumed = node_blobs.chunks(WINDOW);
+    let mut consumed = way_blobs.chunks(WINDOW);
+    let (way_sets, completed_words, set_masks) = (&way_sets, &completed_words, &set_masks);
+    struct WaysWindow {
+        frames: ShardFrames,
+        written: Vec<u64>,
+        extra: u64,
+        for_relations: u64,
+    }
     for_windows(
-        &node_blobs,
+        &way_blobs,
         WINDOW,
         &input,
-        |_, window| {
+        |number, window| {
             let bytes = inflate_window(map, window)?;
-            // The nodes write wants no ways (an unsorted file's node blobs
-            // may hold some).
             let blocks = bytes
                 .iter()
-                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::WireWithoutWays))
+                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::Wire))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut framer = Framer::new(compression);
-            let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
-                .map(|_| ShardEncoder::new(Kind::Nodes))
-                .collect();
-            let mut own = vec![0u64; shards];
-            let mut foreign = vec![0u64; shards];
-            let mut at: Option<usize> = None;
+            let mut encoders: Vec<ShardEncoder<'_>> =
+                (0..shards).map(|_| ShardEncoder::new(Kind::Ways)).collect();
+            let mut out = WaysWindow {
+                frames: Vec::new(),
+                written: vec![0; shards],
+                extra: 0,
+                for_relations: 0,
+            };
+            let mut sets = way_sets[number].iter();
+            let mut node_ids: Vec<i64> = Vec::new();
             let mut pairs = Vec::new();
             let mut tags = Vec::new();
-            let mut near = NearLocator::new(locator);
+            let mut refs = Vec::new();
+            let mut completed_at = 0usize;
             for block in &blocks {
-                for group in block.each_group() {
-                    for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
-                        let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
-                        let mut position = *at.get_or_insert_with(|| needs_ref.position(node.id));
-                        while position < needs_ref.len() && needs_ref.id_at(position) < node.id {
-                            position += 1;
-                        }
-                        at = Some(position);
-                        let need = needs_ref.mask_from(position, node.id) & !bit(shard);
-                        own[usize::from(shard)] += 1;
-                        split_encode::normalize_tags(pairs, repeat, &mut tags);
-                        let (id, lat, lon) = (node.id, node.decimicro_lat, node.decimicro_lon);
-                        for other in each(need) {
-                            foreign[other] += 1;
-                            encoders[other].node(&mut framer, id, lat, lon, &tags)?;
-                        }
-                        encoders[usize::from(shard)].node(&mut framer, id, lat, lon, &tags)
-                    })?;
+                for way in ways_of(block) {
+                    let set = sets.next().ok_or("a way pass saw fewer ways")?;
+                    let touched = set_masks[usize::from(set)];
+                    let way_id = way.id();
+                    let position = seek(completed_words, &mut completed_at, way_id, |w| {
+                        IdMasks::id(*w)
+                    });
+                    let completes = completed_words
+                        .get(position)
+                        .filter(|word| IdMasks::id(**word) == way_id)
+                        .map_or(0, |word| set_masks[(word & 0xFFFF) as usize]);
+                    let mask = touched | completes;
+                    if mask == 0 {
+                        continue;
+                    }
+                    out.extra += u64::from(mask.count_ones() - 1);
+                    out.for_relations += u64::from((completes & !touched).count_ones());
+                    for shard in each(mask) {
+                        out.written[shard] += 1;
+                    }
+                    if options.dry_run {
+                        continue;
+                    }
+                    way.tags(block, &mut pairs)?;
+                    split_encode::normalize_tags(&pairs, Repeat::FirstWins, &mut tags);
+                    let refs = way.encoded_refs(block, &mut node_ids, &mut refs)?;
+                    for shard in each(mask) {
+                        encoders[shard].way(&mut framer, way_id, &tags, refs)?;
+                    }
                 }
             }
-            let frames = encoders
+            out.frames = encoders
                 .iter_mut()
                 .map(|encoder| encoder.finish(&mut framer))
-                .collect::<Result<ShardFrames, _>>()?;
-            Ok((frames, own, foreign))
+                .collect::<Result<_, _>>()?;
+            Ok(out)
         },
-        |(frames, own, foreign)| {
-            shard_files.write(frames)?;
-            consume.window(consumed.next().unwrap_or_default());
-            for shard in 0..shards {
-                report.shards[shard].nodes_own += own[shard];
-                report.shards[shard].nodes_foreign += foreign[shard];
-                report.node_copies_extra += foreign[shard];
+        |out| {
+            if let Some(files) = shard_files.as_mut() {
+                files.write(out.frames)?;
             }
+            consume.window(consumed.next().unwrap_or_default());
+            for (shard, written) in out.written.iter().enumerate() {
+                report.shards[shard].ways += written;
+            }
+            report.way_copies_extra += out.extra;
+            report.way_copies_for_relations += out.for_relations;
             Ok(())
         },
     )?;
     consume.flush();
-    lap(&mut report, "nodes: write");
+    lap(&mut report, "ways: write");
+    let Some(mut shard_files) = shard_files else {
+        report.node_copies_extra = needs.pairs();
+        return Ok(report);
+    };
 
-    // The ways go after the nodes: the kernel appends them in the
-    // background while the relations are encoded, into files of their own.
-    let joining = std::thread::spawn(move || -> Result<Section, String> {
-        let mut shard_files = shard_files;
-        shard_files.append_all(&ways_paths)?;
-        Ok(shard_files)
-    });
-
-    // Pass 6: relations again, written to the shards of their members.
+    // Pass 5: relations again, written to the shards of their members after
+    // the ways.
     progress("relations: write");
-    let mut relations_section = Section::create(
-        (0..shards)
-            .map(|shard| dir.join(format!(".shard-{shard:02}.relations")))
-            .collect(),
-    )?;
     let needs_ref = &needs;
     let member_way_masks_ref = &member_way_masks;
     let relation_area_ref = &relation_area;
@@ -2719,7 +2931,7 @@ fn split(
             Ok(out)
         },
         |out| {
-            relations_section.write(out.frames)?;
+            shard_files.write(out.frames)?;
             consume.window(consumed.next().unwrap_or_default());
             if let Some(file) = global.as_mut() {
                 for frame in out.global {
@@ -2736,26 +2948,13 @@ fn split(
     if let Some(mut file) = global.take() {
         file.flush().map_err(|error| error.to_string())?;
     }
-    let relations_paths: Vec<PathBuf> = relations_section
-        .finish()?
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
     report.input_bytes_released = consume.finish();
-    lap(&mut report, "relations: write");
-
-    // The relations after the ways.
-    progress("join");
-    let mut shard_files = joining
-        .join()
-        .map_err(|_| "appending the ways failed".to_string())??;
-    shard_files.append_all(&relations_paths)?;
     for (shard, (path, bytes)) in shard_files.finish()?.into_iter().enumerate() {
         report.shards[shard].bytes = bytes;
         report.output_bytes += bytes;
         report.paths.push(path);
     }
-    lap(&mut report, "join");
+    lap(&mut report, "relations: write");
     Ok(report)
 }
 

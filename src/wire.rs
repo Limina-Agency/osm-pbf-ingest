@@ -95,6 +95,20 @@ pub(crate) fn packed_ends_cleanly(packed: &[u8]) -> bool {
     packed.last().is_none_or(|&byte| byte < 0x80)
 }
 
+/// Whether every varint of a packed run is as short as its value allows, as
+/// every writer makes them: no varint of several bytes ends in a zero.
+#[inline]
+pub(crate) fn shortest_varints(packed: &[u8]) -> bool {
+    // Without an early exit, so that it is vectorized.
+    let padded = packed
+        .iter()
+        .zip(packed.iter().skip(1))
+        .fold(0u8, |any, (&byte, &next)| {
+            any | (byte >> 7) & u8::from(next == 0)
+        });
+    padded == 0
+}
+
 /// The values of a packed run of varints.
 pub(crate) struct Packed<'a> {
     bytes: &'a [u8],
