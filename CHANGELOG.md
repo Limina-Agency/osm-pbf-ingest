@@ -13,6 +13,12 @@
   or the room under a cgroup limit), where readahead does cost more.
   Compiling Poland with 4.2 GB of memory: 476,000 major page faults to
   10,000, and 159 s to 137 s (with the faster lookups below).
+- `PackedNodeStore::get_many_decimicro` takes about 11% less time
+  (Małopolskie's 31 million way nodes from RAM: 51 to 45 ns each). A way's
+  next node is stored just before the last one as often as just after it, so
+  both sides are looked at before searching; the search has no branches to
+  mispredict; and the block index and each location are prefetched, instead
+  of up to 1 KiB of every block.
 
 ### Splitting a file into shards
 
