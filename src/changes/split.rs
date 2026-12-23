@@ -1343,6 +1343,7 @@ fn for_windows<T: Send>(
     blobs: &[BlobLocation],
     size: usize,
     input: &Input<'_>,
+    keep: u64,
     work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
     mut sink: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1418,7 +1419,7 @@ fn for_windows<T: Send>(
         // workers after their current window.
         let tickets = tickets;
         let mut waiting = std::collections::BTreeMap::new();
-        let mut release = Release::new(input);
+        let mut release = Release::new(input, keep);
         let mut due = 0usize;
         while due < windows.len() {
             let (number, outcome) = result
@@ -1639,9 +1640,11 @@ impl Drop for ReadAhead {
 
 /// The mapped input, read a window at a time.
 struct Input<'m> {
-    // Only `Release` reads it, and only on Unix.
+    // Only `Release` reads these, and only on Unix.
     #[cfg_attr(not(unix), allow(dead_code))]
     map: &'m Mmap,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    file: &'m File,
     ahead: &'m ReadAhead,
 }
 
@@ -1676,6 +1679,8 @@ impl Input<'_> {
 /// stretch starts [`RELEASE_OVERLAP`] before the last one's end.
 struct Release<'i, 'm> {
     input: &'i Input<'m>,
+    /// The bytes of the pass still to be left in the page cache.
+    keep: u64,
     /// The bytes of finished windows not yet dropped.
     pending: Option<(usize, usize)>,
 }
@@ -1686,9 +1691,10 @@ const RELEASE_STEP: usize = 32 << 20;
 const RELEASE_OVERLAP: usize = 2 << 20;
 
 impl<'i, 'm> Release<'i, 'm> {
-    fn new(input: &'i Input<'m>) -> Self {
+    fn new(input: &'i Input<'m>, keep: u64) -> Self {
         Self {
             input,
+            keep,
             pending: None,
         }
     }
@@ -1733,6 +1739,13 @@ impl<'i, 'm> Release<'i, 'm> {
             }
             #[cfg(not(unix))]
             let _ = (start, end, self.input);
+            let len = (end - start) as u64;
+            if self.keep >= len {
+                self.keep -= len;
+            } else {
+                self.keep = 0;
+                drop_cache(self.input.file, start as u64, len);
+            }
         }
     }
 }
@@ -1889,6 +1902,126 @@ impl Drop for Consume<'_> {
     }
 }
 
+/// The page cache a split may count on, in bytes. The kernel keeps what was
+/// used last, which over an input larger than memory is never what the next
+/// pass starts with: it reads all of it again. So the splitter says what to
+/// keep, the ways between the two passes over them as far as they fit, and
+/// drops the rest behind it: the nodes and the shards it writes, which would
+/// push the ways out.
+///
+/// `None` when the input and the shards fit in memory together, and on
+/// systems other than Linux: the cache is left to the kernel.
+fn cache_budget(input_len: u64) -> Option<u64> {
+    let available = available_memory()?;
+    (input_len.saturating_mul(2) > available).then(|| available.saturating_sub(CACHE_RESERVE))
+}
+
+/// The memory [`cache_budget`] leaves to the splitter's own structures and to
+/// the shards on their way to the disk.
+const CACHE_RESERVE: u64 = 5 << 29;
+
+/// What the kernel could give to a program without swapping, in bytes.
+fn available_memory() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let kib: u64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib << 10)
+}
+
+/// Drops a stretch of a file from the page cache, but for pages not written
+/// to the disk yet or still mapped.
+fn drop_cache(file: &File, start: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    if let (Ok(start), Ok(len)) = (libc::off_t::try_from(start), libc::off_t::try_from(len)) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain system call on a descriptor this function borrows,
+        // and only a hint to the kernel.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), start, len, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, start, len);
+}
+
+/// Has a stretch of a file written to the disk: starts that, or with `wait`
+/// sees it done.
+fn write_out(file: &File, start: u64, len: u64, wait: bool) {
+    #[cfg(target_os = "linux")]
+    if let (Ok(start), Ok(len)) = (libc::off64_t::try_from(start), libc::off64_t::try_from(len)) {
+        use std::os::fd::AsRawFd;
+        let flags = if wait {
+            libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                | libc::SYNC_FILE_RANGE_WRITE
+                | libc::SYNC_FILE_RANGE_WAIT_AFTER
+        } else {
+            libc::SYNC_FILE_RANGE_WRITE
+        };
+        // SAFETY: as in `drop_cache`; an error is met again by the write
+        // that follows or the kernel's own writing.
+        unsafe { libc::sync_file_range(file.as_raw_fd(), start, len, flags) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, start, len, wait);
+}
+
+/// Writes the shard files out behind the splitter and drops them from the
+/// page cache, on a thread of its own ([`cache_budget`]).
+struct WriteBehind {
+    written: Option<crossbeam_channel::Sender<(usize, u64, u64)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// How much of a shard file is written out at a time.
+const WRITE_BEHIND_STEP: u64 = 4 << 20;
+/// How much is on its way to the disk before the oldest is waited for.
+const WRITE_BEHIND_DEPTH: u64 = 256 << 20;
+
+impl WriteBehind {
+    fn new(files: Vec<File>) -> Result<Self, String> {
+        let (written, stretches) = crossbeam_channel::unbounded::<(usize, u64, u64)>();
+        let thread = std::thread::Builder::new()
+            .name("split-write-behind".into())
+            .spawn(move || {
+                let mut going = std::collections::VecDeque::new();
+                let mut depth = 0u64;
+                for (file, start, len) in stretches {
+                    write_out(&files[file], start, len, false);
+                    going.push_back((file, start, len));
+                    depth += len;
+                    while depth > WRITE_BEHIND_DEPTH
+                        && let Some((file, start, len)) = going.pop_front()
+                    {
+                        write_out(&files[file], start, len, true);
+                        drop_cache(&files[file], start, len);
+                        depth -= len;
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            written: Some(written),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for WriteBehind {
+    fn drop(&mut self) {
+        self.written = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -2034,28 +2167,61 @@ const SECTION_BUFFER: usize = 256 << 10;
 struct Section {
     files: Vec<BufWriter<File>>,
     paths: Vec<PathBuf>,
+    behind: Option<WriteBehind>,
+    /// Each file's bytes given to its buffer, and to `behind`.
+    sizes: Vec<(u64, u64)>,
 }
 
 impl Section {
-    fn create(paths: Vec<PathBuf>) -> Result<Self, String> {
+    fn create(paths: Vec<PathBuf>, write_behind: bool) -> Result<Self, String> {
         let mut files = Vec::new();
         for path in &paths {
             let file =
                 File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
             files.push(BufWriter::with_capacity(SECTION_BUFFER, file));
         }
-        Ok(Self { files, paths })
+        let behind = if write_behind {
+            let files = files
+                .iter()
+                .map(|file| file.get_ref().try_clone())
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?;
+            Some(WriteBehind::new(files)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            sizes: vec![(0, 0); files.len()],
+            files,
+            paths,
+            behind,
+        })
     }
 
     fn write(&mut self, frames: ShardFrames) -> Result<(), String> {
         for (shard, frames) in frames.into_iter().enumerate() {
             for frame in frames {
-                self.files[shard]
-                    .write_all(&frame)
-                    .map_err(|error| error.to_string())?;
+                self.write_frame(shard, &frame)?;
+            }
+            if let Some(written) = self.behind.as_ref().and_then(|b| b.written.as_ref()) {
+                let (size, sent) = &mut self.sizes[shard];
+                // What the buffer still holds is not in the file yet.
+                let whole = (*size - self.files[shard].buffer().len() as u64) / WRITE_BEHIND_STEP
+                    * WRITE_BEHIND_STEP;
+                if whole > *sent {
+                    let _ = written.send((shard, *sent, whole - *sent));
+                    *sent = whole;
+                }
             }
         }
         Ok(())
+    }
+
+    fn write_frame(&mut self, shard: usize, frame: &[u8]) -> Result<(), String> {
+        self.sizes[shard].0 += frame.len() as u64;
+        self.files[shard]
+            .write_all(frame)
+            .map_err(|error| error.to_string())
     }
 
     /// Flushes every file; returns their paths and sizes.
@@ -2222,8 +2388,12 @@ fn split(
     let mut consume = Consume::new(punch_file, index.data_blobs())?;
     let input = Input {
         map: &map,
+        file: &file,
         ahead: &ahead,
     };
+    // Whether the page cache cannot hold the input and the shards.
+    let tight = cache_budget(index.file_len()).is_some();
+    let nothing = if tight { 0 } else { u64::MAX };
     let map = &map[..];
     // A file not declared sorted (openstreetmap.fr extracts) has every blob
     // looked at in the first pass; a sorted one only its node and relation
@@ -2318,6 +2488,7 @@ fn split(
         &first_blobs,
         WINDOW,
         &input,
+        if read_nodes { nothing } else { u64::MAX },
         |_, window| {
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
@@ -2470,10 +2641,18 @@ fn split(
         ways: u64,
         crossing: u64,
     }
+    let ways_kept = cache_budget(index.file_len()).map_or(u64::MAX, |budget| {
+        let relations: u64 = relation_blobs
+            .iter()
+            .map(|b| u64::from(b.payload_len))
+            .sum();
+        budget.saturating_sub(relations)
+    });
     for_windows(
         &way_blobs,
         WINDOW,
         &input,
+        ways_kept,
         |_, window| {
             let mut out = TouchedWindow {
                 areas: Vec::new(),
@@ -2669,6 +2848,7 @@ fn split(
             (0..shards)
                 .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
                 .collect(),
+            tight,
         )?;
         for (shard, area) in boxes.iter().enumerate() {
             let header = shard_header(index.header(), Some(*area));
@@ -2676,9 +2856,7 @@ fn split(
                 raw_size: None,
                 data: Some(BlobData::Raw(encode_header(&header))),
             };
-            files.files[shard]
-                .write_all(&frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))
-                .map_err(|error| error.to_string())?;
+            files.write_frame(shard, &frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))?;
         }
         let needs_ref = &needs;
         // The last pass over the node blobs.
@@ -2688,6 +2866,7 @@ fn split(
             &node_blobs,
             WINDOW,
             &input,
+            nothing,
             |_, window| {
                 let bytes = inflate_window(map, window)?;
                 // The nodes write wants no ways (an unsorted file's node blobs
@@ -2767,6 +2946,7 @@ fn split(
         &way_blobs,
         WINDOW,
         &input,
+        nothing,
         |number, window| {
             let bytes = inflate_window(map, window)?;
             let blocks = bytes
@@ -2870,6 +3050,7 @@ fn split(
         &relation_blobs,
         RELATION_WINDOW,
         &input,
+        u64::MAX,
         |_, window| {
             let mut cursor = node_map.cursor();
             let mut out: Vec<(u64, Vec<i64>)> = Vec::new();
@@ -2961,6 +3142,7 @@ fn split(
         &relation_blobs,
         RELATION_WINDOW,
         &input,
+        u64::MAX,
         |number, window| {
             let mut next = window_firsts_ref[number];
             let bytes = inflate_window(map, window)?;
@@ -3711,6 +3893,7 @@ mod tests {
         let ahead = ReadAhead::new(&file);
         let input = Input {
             map: &map,
+            file: &file,
             ahead: &ahead,
         };
         let mapped_kib = || -> u64 {
@@ -3729,6 +3912,7 @@ mod tests {
             index.data_blobs(),
             2,
             &input,
+            u64::MAX,
             |_, window| {
                 let (start, len) = Input::span(window).unwrap();
                 Ok(map[start..start + len].iter().map(|b| u64::from(*b)).sum())
@@ -3895,6 +4079,67 @@ mod tests {
             };
             for id in (-100..20_000).chain([1 << 40, i64::MAX, i64::MIN]) {
                 assert_eq!(map.get(id), plain(id), "{starts:?} id {id}");
+            }
+        }
+    }
+
+    /// An index with node cells gives the shards that reading the nodes does,
+    /// whether the cuts run between the cells or, the cells being of no use
+    /// then, through them.
+    #[test]
+    fn node_cells_give_the_same_shards() {
+        let grid = |xs: Vec<i32>, ys: Vec<i32>| SplitLayout::Given(ShardLayout::Grid { xs, ys });
+        let layouts = [
+            (
+                true,
+                SplitLayout::Balanced {
+                    shards: 8,
+                    stride: 1,
+                },
+            ),
+            (
+                true,
+                grid(vec![191_000_000, 193_000_000], vec![502_000_000]),
+            ),
+            (false, grid(vec![191_000_001], vec![502_345_678])),
+        ];
+        for sorted in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.osm.pbf");
+            std::fs::write(&input, many_blocks(sorted)).unwrap();
+            let path = PreparedIndex::default_path(&input);
+            let bytes = std::fs::read(&input).unwrap();
+            PreparedIndex::build_to(&bytes[..], None, Some(1), &path).unwrap();
+            let prepared = PreparedIndex::read(&path, &input).unwrap();
+            assert!(prepared.node_cells().is_some());
+            for (number, (between, layout)) in layouts.iter().enumerate() {
+                if let SplitLayout::Given(layout) = layout {
+                    assert_eq!(layout.cuts_between_cells(), *between);
+                }
+                let options = SplitOptions {
+                    layout: layout.clone(),
+                    compression: SplitCompression::Zlib(1),
+                    relations_file: true,
+                    dry_run: false,
+                };
+                let plain = dir.path().join(format!("{number}-plain"));
+                let with = dir.path().join(format!("{number}-cells"));
+                let want = split_pbf(&input, &plain, &options, |_| {}).unwrap();
+                let got = split_pbf_with_index(&input, &with, &options, &prepared, |_| {}).unwrap();
+                assert_eq!((want.nodes, want.node_runs), (got.nodes, got.node_runs));
+                let mut names: Vec<_> = std::fs::read_dir(&plain)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                assert_eq!(names.len(), layout.shards() + 1, "nothing else is left");
+                for name in names {
+                    assert!(
+                        std::fs::read(plain.join(&name)).unwrap()
+                            == std::fs::read(with.join(&name)).unwrap(),
+                        "sorted {sorted}, layout {number}: {name:?} differs"
+                    );
+                }
             }
         }
     }

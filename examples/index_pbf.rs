@@ -282,18 +282,23 @@ mod test_pbf;
 mod tests {
     use super::*;
 
+    const CONTENTS: Contents = Contents {
+        stride: None,
+        node_cells: true,
+    };
+
     #[test]
     fn rebuild_after_interruption_between_publications() {
         let dir = tempfile::tempdir().unwrap();
         let pbf = dir.path().join("input.pbf");
         let index = PreparedIndex::default_path(&pbf);
         let old = test_pbf::pbf_file(true, &[]);
-        index_stream(old.as_slice(), &pbf, &index, None, publish_index).unwrap();
+        index_stream(old.as_slice(), &pbf, &index, CONTENTS, publish_index).unwrap();
         PreparedIndex::read(&index, &pbf).unwrap();
 
         let new = test_pbf::sorted_fixture();
         // Simulate a failed final rename in the same path the CLI uses.
-        let result = index_stream(new.as_slice(), &pbf, &index, None, |_, _| {
+        let result = index_stream(new.as_slice(), &pbf, &index, CONTENTS, |_, _| {
             Err("interrupted before index publication".into())
         });
         assert_eq!(
@@ -302,7 +307,7 @@ mod tests {
         );
         assert!(!index.try_exists().unwrap());
         assert_eq!(std::fs::read(&pbf).unwrap(), new);
-        rebuild(&pbf, &index, None).unwrap();
+        rebuild(&pbf, &index, CONTENTS).unwrap();
         let recovered = PreparedIndex::read(&index, &pbf).unwrap();
         assert!(!recovered.index().data_blobs().is_empty());
     }
@@ -313,9 +318,9 @@ mod tests {
         let pbf = dir.path().join("input.pbf");
         let index = PreparedIndex::default_path(&pbf);
         let original = test_pbf::sorted_fixture();
-        index_stream(original.as_slice(), &pbf, &index, None, publish_index).unwrap();
+        index_stream(original.as_slice(), &pbf, &index, CONTENTS, publish_index).unwrap();
         let original_index = std::fs::read(&index).unwrap();
-        assert!(index_stream(&[0, 0][..], &pbf, &index, None, publish_index).is_err());
+        assert!(index_stream(&[0, 0][..], &pbf, &index, CONTENTS, publish_index).is_err());
         assert_eq!(std::fs::read(&pbf).unwrap(), original);
         assert_eq!(std::fs::read(&index).unwrap(), original_index);
         PreparedIndex::read(&index, &pbf).unwrap();
@@ -335,12 +340,12 @@ mod tests {
         }
 
         let new = test_pbf::sorted_fixture();
-        let streamed = index_stream(new.as_slice(), &pbf, &index, None, publish_index);
+        let streamed = index_stream(new.as_slice(), &pbf, &index, CONTENTS, publish_index);
         assert_eq!(
             streamed.err().as_deref(),
             Some("PBF and index need distinct paths")
         );
-        let rebuilt = rebuild(&pbf, &index, None);
+        let rebuilt = rebuild(&pbf, &index, CONTENTS);
         assert_eq!(
             rebuilt.err().as_deref(),
             Some("PBF and index need distinct paths")

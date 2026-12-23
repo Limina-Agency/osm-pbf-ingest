@@ -655,7 +655,7 @@ fn blob_facts(
         });
     };
     let contents = block_contents(&block);
-    let mut runs = Some(Vec::new()).filter(|_| node_cells);
+    let mut runs = node_cells.then(Vec::new);
     let mut pairs = Vec::new();
     if contents.has_nodes
         && let Some(out) = &mut runs
@@ -897,5 +897,71 @@ mod tests {
             std::fs::write(&pbf, &changed).unwrap();
             assert!(PreparedIndex::read(&path, &pbf).is_err());
         }
+    }
+
+    #[test]
+    fn node_cells_are_kept_in_the_index_and_copied_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = dir.path().join("test.osm.pbf");
+        let bytes = sample(true);
+        std::fs::write(&pbf, &bytes).unwrap();
+        let path = PreparedIndex::default_path(&pbf);
+        let built = PreparedIndex::build_to(&bytes[..], None, Some(1), &path).unwrap();
+        let read = PreparedIndex::read(&path, &pbf).unwrap();
+        assert_eq!(read.facts(), built.facts());
+        assert_eq!(read.histogram(), built.histogram());
+        let plain = PreparedIndex::build(&bytes[..], None, Some(1)).unwrap();
+        assert_eq!(read.facts(), plain.facts());
+        assert!(plain.node_cells().is_none());
+
+        let cells = read.node_cells().unwrap();
+        let mut nodes = 0;
+        for (stretch, facts) in cells.stretches(1).into_iter().zip(read.facts()) {
+            let blob = cells.read(stretch).unwrap();
+            assert_eq!(blob.is_empty(), !facts.contents.has_nodes);
+            if !blob.is_empty() {
+                let mut first = None;
+                nodes += node_cells::decode(
+                    &blob,
+                    |cell| cell,
+                    |id, _| {
+                        first.get_or_insert(id);
+                    },
+                )
+                .unwrap();
+                assert_eq!(first, facts.ids(ObjectKind::Node).map(|ids| ids.0));
+            }
+        }
+        let counted: u64 = read.histogram().unwrap().cells.iter().map(|c| c.2).sum();
+        assert_eq!(nodes, counted);
+
+        let copy = dir.path().join("copy.idx");
+        read.write(&copy).unwrap();
+        let index = std::fs::read(&path).unwrap();
+        assert_eq!(std::fs::read(&copy).unwrap(), index);
+        for len in [0, 11, 12, 19, index.len() / 2, index.len() - 1] {
+            std::fs::write(&copy, &index[..len]).unwrap();
+            assert!(PreparedIndex::read(&copy, &pbf).is_err(), "{len} bytes");
+        }
+    }
+
+    #[test]
+    fn a_pbf_whose_ids_do_not_rise_is_indexed_without_node_cells() {
+        let node = |id, lng| test_pbf::TestNode {
+            id,
+            lat: 50.0,
+            lng,
+            tags: &[],
+        };
+        let nodes = [node(5, 19.0), node(3, 20.0)];
+        let bytes = test_pbf::pbf_file(false, &[test_pbf::node_block(&nodes)]);
+        let dir = tempfile::tempdir().unwrap();
+        let pbf = dir.path().join("test.osm.pbf");
+        std::fs::write(&pbf, &bytes).unwrap();
+        let path = PreparedIndex::default_path(&pbf);
+        PreparedIndex::build_to(&bytes[..], None, None, &path).unwrap();
+        let read = PreparedIndex::read(&path, &pbf).unwrap();
+        assert!(read.node_cells().is_none());
+        assert_eq!(read.facts()[0].ids(ObjectKind::Node), Some((3, 5)));
     }
 }

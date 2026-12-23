@@ -172,6 +172,19 @@ mod tests {
     }
 
     #[test]
+    fn a_varint_longer_than_it_needs_is_found_anywhere_in_a_run() {
+        // Zeros of one byte are as short as they can be.
+        let mut run = [0u8, 0x81, 0x01, 0, 0, 0xff, 0xff, 0x7f, 0].repeat(20);
+        assert!(shortest_varints(&run) && shortest_varints(&[]) && shortest_varints(&[0]));
+        for at in [0, 3, 90, run.len()] {
+            run.splice(at..at, [0x85, 0x00]);
+            assert!(!shortest_varints(&run), "at {at}");
+            run.drain(at..at + 2);
+            assert!(shortest_varints(&run));
+        }
+    }
+
+    #[test]
     fn fields_are_read_in_order_and_bad_framing_is_unusual() {
         // 1: varint 150, 2: bytes "hi", 3: fixed64, 4: fixed32.
         let bytes = [

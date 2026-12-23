@@ -27,6 +27,24 @@
   and they stayed mapped for the rest of the split. Europe into 64 shards
   with an index: peak resident memory 4.0 to 3.2 GiB, same time.
 
+- The split writes the nodes, the ways and the relations straight into the
+  shard files. The ways and relations went to temporary files first and were
+  copied behind the nodes at the end, which wrote 15 GB of a Europe split
+  twice.
+
+- `index_file::PreparedIndex::build_to`, which `index_pbf` now uses, also
+  keeps the 0.05-degree cell of every node in the index (Germany: 96 MB). A
+  split with that index does not read the nodes to find their shards.
+  `index_pbf --no-node-cells` leaves them out. An index with them has version
+  2; version 1 is still read.
+
+- On Linux, a split whose files do not fit in memory keeps the ways in the
+  page cache between its two passes over them, as far as they fit, and drops
+  the nodes and the shards from it.
+
+- New build profile `dist` (`cargo build --profile dist`): 8% less CPU for the
+  splitter.
+
 ### Locating more nodes than fit in memory
 
 - New `stream_node_locations` reads the node blobs once and hands a callback
