@@ -96,6 +96,8 @@ pub mod changes;
 pub mod extract;
 pub mod index_file;
 mod locate;
+#[cfg(unix)]
+mod memory;
 mod model;
 pub mod node_store;
 pub mod object_lookup;

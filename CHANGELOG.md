@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Node lookups
+
+- A node store in mapped files that fits in memory stays there. The store
+  told the kernel its pages are read at random, to turn readahead off, and
+  since Linux 6.3 that also makes the kernel reclaim them as if nothing had
+  read them: whatever else streamed through the page cache pushed the store
+  out, and lookups read it back a page at a time. The advice is now only
+  given to a store of more than half the available memory (`MemAvailable`,
+  or the room under a cgroup limit), where readahead does cost more.
+  Compiling Poland with 4.2 GB of memory: 476,000 major page faults to
+  10,000, and 159 s to 137 s (with the faster lookups below).
+
 ### Splitting a file into shards
 
 - New `changes::split_pbf_consuming` splits as `split_pbf` does and gives
