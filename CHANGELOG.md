@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### Reading blobs and tags
+
+- Passes 1 and 2 unpack blobs with libdeflate, as the blob index and the
+  splitter do, into a buffer each worker keeps. A blob whose `raw_size` is
+  wrong or missing still goes through flate2, so what is accepted and what
+  is an error stay the same.
+- `Tags` stores its pairs back to back in one string, with where each key and
+  value ends beside it, instead of a string for every key and value: two
+  allocations an object, whatever its tags. New `Tags::into_parts` hands
+  those over to a caller that keeps tags the same way.
+
+Reading Małopolskie on 4 threads: pass 1 takes 415 ms before and 377 after,
+decoding in pass 2 2.70 and 2.47 s of thread time (means of three runs).
+
+### Node lookups
+
+- A node store in mapped files that fits in memory stays there. The store
+  told the kernel its pages are read at random, to turn readahead off, and
+  since Linux 6.3 that also makes the kernel reclaim them as if nothing had
+  read them: whatever else streamed through the page cache pushed the store
+  out, and lookups read it back a page at a time. The advice is now only
+  given to a store of more than half the available memory (`MemAvailable`,
+  or the room under a cgroup limit), where readahead does cost more.
+  Compiling Poland with 4.2 GB of memory: 476,000 major page faults to
+  10,000, and 159 s to 137 s (with the faster lookups below).
+- `PackedNodeStore::get_many_decimicro` takes about 11% less time
+  (Małopolskie's 31 million way nodes from RAM: 51 to 45 ns each). A way's
+  next node is stored just before the last one as often as just after it, so
+  both sides are looked at before searching; the search has no branches to
+  mispredict; and the block index and each location are prefetched, instead
+  of up to 1 KiB of every block.
+
 ### Splitting a file into shards
 
 - New `changes::split_pbf_consuming` splits as `split_pbf` does and gives
