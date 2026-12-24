@@ -1,12 +1,6 @@
 # Changelog
 
-## 0.9.0 (2026-12-25)
-
-### Breaking
-
-- `changes::SplitReport` has a new public field, `input_bytes_released`.
-  Code that builds the struct field by field must set it; code that only
-  reads the report is unaffected (#22).
+## Unreleased
 
 ### Exporting a routing graph
 
@@ -17,6 +11,14 @@
   `RoadGraph::write_graphml` a directed graph for NetworkX or igraph. The
   drivable network of Małopolskie (585,581 nodes, 622,493 edges) builds in
   1.5 s on 4 threads. `examples/export_graph.rs` runs it.
+
+## 0.9.0 (2026-12-25)
+
+### Breaking
+
+- `changes::SplitReport` has a new public field, `input_bytes_released`.
+  Code that builds the struct field by field must set it; code that only
+  reads the report is unaffected (#22).
 
 ### Splitting a file into shards
 
