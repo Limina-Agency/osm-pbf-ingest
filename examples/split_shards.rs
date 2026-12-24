@@ -3,7 +3,7 @@
 //! Usage:
 //!   cargo run --release --example split_shards -- <in.osm.pbf> <out_dir>
 //!       (--grid <lng,lng,...>/<lat,lat,...> | --balanced <shards> [--stride <n>])
-//!       [--raw | --zlib <level>] [--threads <n>] [--consume-input | --index <in.osm.pbf.idx>]
+//!       [--raw | --zlib <level>] [--threads <n>] [--index <in.osm.pbf.idx>] [--consume-input]
 //!
 //! With `--index`, the split takes the blob index (and, when its stride
 //! matches, the node histogram) from a file `index_pbf` wrote, rather than
@@ -14,13 +14,14 @@
 //! prints a JSON report with each pass's time and the process's peak memory.
 //!
 //! `--consume-input` gives the input's disk back as the split goes
-//! (`split_pbf_consuming`): the shards take the room the input frees, and the
+//! (`split_pbf_consuming`, or `split_pbf_consuming_with_index` with
+//! `--index`): the shards take the room the input frees, and the
 //! input is left as zeros past its header, so only use it on a copy that is
 //! deleted afterwards.
 
 use osm_pbf_ingest::changes::{
     ShardLayout, SplitCompression, SplitLayout, SplitOptions, split_pbf, split_pbf_consuming,
-    split_pbf_with_index,
+    split_pbf_consuming_with_index, split_pbf_with_index,
 };
 use osm_pbf_ingest::index_file::PreparedIndex;
 use std::path::PathBuf;
@@ -99,11 +100,15 @@ fn main() -> Result<(), String> {
         dry_run,
     };
     let progress = |stage: &str| eprintln!("[{:7.1}s] {stage}", start.elapsed().as_secs_f64());
-    let report = match (&index, consume_input) {
-        (Some(_), true) => return Err("--index and --consume-input cannot be used together".into()),
-        (Some(path), false) => {
-            let prepared = PreparedIndex::read(path, &input)?;
-            split_pbf_with_index(&input, &dir, &options, &prepared, progress)?
+    let prepared = index
+        .map(|path| PreparedIndex::read(&path, &input))
+        .transpose()?;
+    let report = match (&prepared, consume_input) {
+        (Some(prepared), true) => {
+            split_pbf_consuming_with_index(&input, &dir, &options, prepared, progress)?
+        }
+        (Some(prepared), false) => {
+            split_pbf_with_index(&input, &dir, &options, prepared, progress)?
         }
         (None, true) => split_pbf_consuming(&input, &dir, &options, progress)?,
         (None, false) => split_pbf(&input, &dir, &options, progress)?,

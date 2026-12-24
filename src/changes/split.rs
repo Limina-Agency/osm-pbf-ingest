@@ -11,19 +11,19 @@
 //! The split never builds a node store. It reads the file in these passes,
 //! each over only the blobs holding the object type it needs:
 //!
-//! 1. relations: which ways and nodes complete an area relation;
-//! 2. nodes: a run-length map from node id to shard (consecutive ids mostly
-//!    sit in one place, so the runs are few);
-//! 3. ways: the shards each way touches, and so each area relation's shards;
-//! 4. ways again: each way written to its shards, recording the nodes a
-//!    shard needs from outside its box;
-//! 5. nodes again: each node written to its own shard and the shards that
+//! 1. nodes and relations: a run-length map from node id to shard
+//!    (consecutive ids mostly sit in one place, so the runs are few); which
+//!    ways and nodes complete an area relation;
+//! 2. ways: the shards each way touches, and so each area relation's shards
+//!    and the nodes a shard needs from outside its box;
+//! 3. nodes again: each node written to its own shard and the shards that
 //!    need it;
-//! 6. relations again: each relation written to the shards of its members.
+//! 4. ways again: each written to its shards;
+//! 5. relations again: each written to the shards of its members.
 //!
-//! Every shard file is sorted by type then id: the ways go to a temporary
-//! file per shard, the nodes straight into the shard files, then the ways
-//! are appended (copied by the kernel) and the relations written after them.
+//! Every shard file is sorted by type then id, and since all that a pass
+//! needs to know is known before the first write, the nodes, the ways and
+//! the relations go straight into the shard files, one after the other.
 //! Shard blocks are encoded straight from the input blocks
 //! ([`split_encode`](super::split_encode)), never as owned objects.
 
@@ -31,8 +31,11 @@ use super::split_encode::{self, Framer, Kind, Member, Peeked, ShardEncoder};
 use crate::RelationMemberType;
 use crate::blob_index::{Blob, BlobData, BlobLocation, ObjectKind, PbfBlobIndex};
 use crate::index_file::PreparedIndex;
+use crate::node_cells::{self, CELL, NodeCells, read_at};
 use crate::osm_block::proto::OSMPBF::__buffa::view::{RelationView, WayView};
-use crate::osm_block::{Block, Decoding, Group, PlainWay, TagPair, for_each_node};
+use crate::osm_block::{
+    Block, Decoding, Group, PlainWay, TagPair, append_refs, decode_refs, for_each_node,
+};
 use crate::pbf_writer::{BLOB_TYPE_HEADER, Header, encode_header, frame_blob};
 use crate::tags::{Repeat, TagsRef};
 use buffa::Message as _;
@@ -42,6 +45,7 @@ use rustc_hash::FxHashMap as HashMap;
 use serde::Serialize;
 use std::fs::File;
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
@@ -54,8 +58,6 @@ const WINDOW: usize = 16;
 const RELATION_WINDOW: usize = 2;
 /// The most shards a split makes: a shard set is a `u64`.
 pub const MAX_SHARDS: usize = 64;
-/// One histogram cell, in 1e-7 degrees (0.05 degrees).
-const CELL: i64 = 500_000;
 
 /// How shard blocks are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -130,6 +132,25 @@ impl ShardLayout {
                     }
                 }
             }
+        }
+    }
+
+    /// Whether every cut runs along the edges of the node cells, so that all
+    /// of a cell lies in one shard. A balanced layout's do, as it is cut from
+    /// the histogram on the same cells.
+    fn cuts_between_cells(&self) -> bool {
+        fn on_edge(at: i32) -> bool {
+            i64::from(at).rem_euclid(CELL) == 0
+        }
+        fn tree(node: &KdNode) -> bool {
+            match node {
+                KdNode::Leaf(_) => true,
+                KdNode::Split { at, low, high, .. } => on_edge(*at) && tree(low) && tree(high),
+            }
+        }
+        match self {
+            Self::Grid { xs, ys } => xs.iter().chain(ys).all(|at| on_edge(*at)),
+            Self::Tree { root } => tree(root),
         }
     }
 
@@ -453,7 +474,8 @@ pub struct SplitOptions {
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SplitReport {
     pub input_bytes: u64,
-    /// Input bytes turned into holes by [`split_pbf_consuming`].
+    /// Input bytes turned into holes by [`split_pbf_consuming`] or
+    /// [`split_pbf_consuming_with_index`].
     pub input_bytes_released: u64,
     pub output_bytes: u64,
     pub passes: Vec<(String, f64)>,
@@ -490,6 +512,71 @@ pub struct ShardReport {
     pub ways: u64,
     pub relations: u64,
     pub bytes: u64,
+}
+
+/// The node map from the index's node cells rather than from the nodes, and
+/// how many nodes there are; the runs are the ones the nodes would give, a
+/// node of another shard being one of another cell too.
+fn node_map_from_cells(
+    cells: &NodeCells,
+    locator: &Locator<'_>,
+) -> Result<(NodeMapBuilder, u64), String> {
+    type Runs = (Vec<(i64, u16)>, u64);
+    let decode = |stretch: &(u64, &[u32])| -> Result<Runs, String> {
+        let bytes = cells.read(*stretch)?;
+        let mut runs: Vec<(i64, u16)> = Vec::new();
+        let mut nodes = 0u64;
+        let mut at = 0usize;
+        for len in stretch.1.iter().filter(|len| **len > 0) {
+            let blob = &bytes[at..at + *len as usize];
+            at += *len as usize;
+            nodes += node_cells::decode(
+                blob,
+                |(row, column)| {
+                    let edge = |cell: i32| (i64::from(cell) * CELL) as i32;
+                    locator.shard(edge(row), edge(column))
+                },
+                |id, shard| {
+                    if runs.last().is_none_or(|last| last.1 != shard) {
+                        runs.push((id, shard));
+                    }
+                },
+            )?;
+        }
+        Ok((runs, nodes))
+    };
+    // A few stretches are decoded while the ones before are added.
+    let stretches = cells.stretches(512 << 10);
+    let mut batches = stretches.chunks(2 * rayon::current_num_threads());
+    let mut decoded: Vec<Result<Runs, String>> = Vec::new();
+    let mut map = NodeMapBuilder::new();
+    let mut nodes = 0u64;
+    let mut last = None;
+    loop {
+        let batch = batches.next();
+        let (added, next) = rayon::join(
+            || -> Result<(), String> {
+                for runs in std::mem::take(&mut decoded) {
+                    let (runs, count) = runs?;
+                    nodes += count;
+                    for (start, shard) in runs {
+                        if last != Some(shard) {
+                            map.push(start, shard);
+                            last = Some(shard);
+                        }
+                    }
+                }
+                Ok(())
+            },
+            || batch.map(|batch| batch.par_iter().map(decode).collect::<Vec<_>>()),
+        );
+        added?;
+        match next {
+            Some(next) => decoded = next,
+            None => break,
+        }
+    }
+    Ok((map, nodes))
 }
 
 /// A node-id to shard map: runs of consecutive (present) ids in one shard.
@@ -581,6 +668,7 @@ impl<T: Copy> Chunked<T> {
     /// One list, made a chunk at a time, each let go once copied.
     fn into_vec(self) -> Vec<T> {
         let mut all = Vec::with_capacity(self.len);
+        in_huge_pages(all.spare_capacity_mut());
         for chunk in self.chunks {
             all.extend_from_slice(&chunk);
         }
@@ -718,61 +806,123 @@ impl NodeMap {
             let index = starts.partition_point(|start| *start <= id);
             return (index > 0).then(|| shards[index - 1]);
         }
+        self.run_of(id).0
+    }
+
+    /// The shard of `id`, and ids around it that have the same: its run, as
+    /// far as the bucket shows it. Not for a plain map.
+    #[inline]
+    fn run_of(&self, id: i64) -> (Option<u16>, Range<i64>) {
         if id < self.first {
             // Every run starts at or after the first.
-            return None;
+            return (None, i64::MIN..self.first);
         }
         let bucket = (id >> BUCKET_BITS) as usize;
         if bucket + 1 >= self.heads.len() {
-            return self.tail;
+            return (self.tail, id..i64::MAX);
         }
         let low = self.heads[bucket] as usize;
         let high = self.heads[bucket + 1] as usize;
-        let offset = (id & ((1 << BUCKET_BITS) - 1)) as u32;
+        let base = id >> BUCKET_BITS << BUCKET_BITS;
+        // Past every entry that starts at or before the id.
+        let until = entry((id - base) as u32, SHARD_MASK);
         let entries = &self.entries[low..high];
-        // The first entry is at offset 0, so some entry covers the id.
-        let at = if entries.len() <= 16 {
-            // Entries are in offset order: the covering one is the last at
-            // or before the id, counted without a branch per entry.
-            entries[1..]
+        // The first entry is at offset 0, so some entry covers the id: the
+        // last at or before it. Entries are in offset order, so in a bucket
+        // of few they are counted, without a branch per entry.
+        let after = if entries.len() <= 64 {
+            entries
                 .iter()
-                .map(|packed| usize::from(unpack(*packed) >> SHARD_BITS <= offset))
-                .sum::<usize>()
+                .map(|entry| Entry::from(*entry <= until))
+                .sum::<Entry>() as usize
         } else {
-            entries.partition_point(|packed| unpack(*packed) >> SHARD_BITS <= offset) - 1
+            entries.partition_point(|entry| *entry <= until)
         };
-        Some((unpack(entries[at]) & SHARD_MASK) as u16)
+        let end = entries.get(after).map_or(1 << BUCKET_BITS, |next| {
+            i64::from(unpack(*next) >> SHARD_BITS)
+        });
+        let covering = unpack(entries[after - 1]);
+        (
+            Some((covering & SHARD_MASK) as u16),
+            base + i64::from(covering >> SHARD_BITS)..base + end,
+        )
     }
 
-    /// [`get`](Self::get) for every id of `ids`, into `out`. The bucket
-    /// heads of all the ids are fetched first, then their entries, so the
-    /// cache misses of one way's nodes overlap instead of following one
-    /// another.
+    /// [`get`](Self::get) for every id of `ids`, into `out`: best for the
+    /// ids of many ways at once. The bucket heads are fetched some ids ahead
+    /// and the entries fewer ahead, so that the cache misses of many ids
+    /// overlap instead of following one another; and an id in the run of the
+    /// id before it takes that one's shard.
     fn get_many(&self, ids: &[i64], out: &mut Vec<Option<u16>>) {
+        /// How many ids ahead an id's entries are fetched, and its bucket
+        /// head as many again.
+        const AHEAD: usize = 24;
         out.clear();
-        if self.plain.is_some() || ids.len() < 2 {
+        if self.plain.is_some() {
             out.extend(ids.iter().map(|id| self.get(*id)));
             return;
         }
+        out.reserve(ids.len());
         let buckets = self.heads.len().saturating_sub(1);
-        for id in ids {
-            let bucket = (*id >> BUCKET_BITS) as usize;
-            if *id >= 0 && bucket < buckets {
+        let bucket_of = |id: i64| {
+            usize::try_from(id >> BUCKET_BITS)
+                .ok()
+                .filter(|bucket| *bucket < buckets)
+        };
+        let fetch_head = |id: i64| {
+            if let Some(bucket) = bucket_of(id) {
                 prefetch(&self.heads[bucket]);
             }
-        }
-        for id in ids {
-            let bucket = (*id >> BUCKET_BITS) as usize;
-            if *id >= 0 && bucket < buckets {
+        };
+        let fetch_entries = |id: i64| {
+            if let Some(bucket) = bucket_of(id) {
                 prefetch(&self.entries[self.heads[bucket] as usize]);
             }
+        };
+        ids.iter().take(2 * AHEAD).for_each(|id| fetch_head(*id));
+        ids.iter().take(AHEAD).for_each(|id| fetch_entries(*id));
+        let mut run = 0..0;
+        let mut shard = None;
+        for (at, id) in ids.iter().enumerate() {
+            if let Some(ahead) = ids.get(at + 2 * AHEAD) {
+                fetch_head(*ahead);
+            }
+            if let Some(ahead) = ids.get(at + AHEAD) {
+                fetch_entries(*ahead);
+            }
+            if !run.contains(id) {
+                (shard, run) = self.run_of(*id);
+            }
+            out.push(shard);
         }
-        out.extend(ids.iter().map(|id| self.get(*id)));
     }
 
     fn cursor(&self) -> MapCursor<'_> {
         MapCursor { map: self }
     }
+}
+
+/// Asks the kernel to hold a list that is about to be filled in huge pages,
+/// where it does so on request. A list of hundreds of MiB read at random
+/// misses the CPU's address cache at nearly every read in pages of 4 KiB.
+fn in_huge_pages<T>(room: &mut [std::mem::MaybeUninit<T>]) {
+    #[cfg(target_os = "linux")]
+    {
+        const HUGE: usize = 2 << 20;
+        let bytes = size_of_val(room);
+        let start = room.as_mut_ptr() as usize;
+        let (from, to) = (start.next_multiple_of(HUGE), (start + bytes) / HUGE * HUGE);
+        if from < to {
+            // SAFETY: the range lies inside `room`; the advice changes how
+            // its memory is held, not what it holds. A kernel that refuses
+            // leaves it as it was.
+            unsafe {
+                libc::madvise(from as *mut libc::c_void, to - from, libc::MADV_HUGEPAGE);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = room;
 }
 
 /// Asks the CPU to start loading `value`'s cache line.
@@ -837,6 +987,10 @@ impl SetTable {
         Ok(number)
     }
 
+    fn mask(&self, number: u16) -> u64 {
+        self.sets.lock().expect("shard sets").1[usize::from(number)]
+    }
+
     fn masks(&self) -> Vec<u64> {
         self.sets.lock().expect("shard sets").1.clone()
     }
@@ -849,7 +1003,15 @@ impl SetTable {
 struct IdMasks {
     words: Vec<u64>,
     masks: Vec<u64>,
+    /// Where the words of each `1 << bucket_bits` ids from the first begin,
+    /// about [`IDS_PER_BUCKET`] of them: an id is searched for among those.
+    /// A search of all the words misses the cache at nearly every step, and
+    /// the relations look up every member (Europe: 48 million ways).
+    heads: Vec<u32>,
+    bucket_bits: u32,
 }
+
+const IDS_PER_BUCKET: u64 = 8;
 
 /// Ids from -2^47 to 2^47 fit a word over a 16-bit set number.
 const ID_BIAS: i64 = 1 << 47;
@@ -866,6 +1028,35 @@ impl IdMasks {
         (word >> 16) as i64 - ID_BIAS
     }
 
+    /// From words sorted by id, each id once.
+    fn new(words: Vec<u64>, masks: Vec<u64>) -> Self {
+        let mut ids = Self {
+            words,
+            masks,
+            heads: Vec::new(),
+            bucket_bits: 0,
+        };
+        let (Some(first), Some(last)) = (ids.words.first(), ids.words.last()) else {
+            return ids;
+        };
+        if u32::try_from(ids.words.len()).is_err() {
+            return ids;
+        }
+        let (first, last) = (first >> 16, last >> 16);
+        let spread = (last - first) / ids.words.len() as u64 * IDS_PER_BUCKET;
+        ids.bucket_bits = 64 - (spread | 1).leading_zeros();
+        let buckets = ((last - first) >> ids.bucket_bits) as usize + 1;
+        ids.heads.reserve_exact(buckets + 1);
+        for (at, word) in ids.words.iter().enumerate() {
+            let bucket = (((word >> 16) - first) >> ids.bucket_bits) as usize;
+            while ids.heads.len() <= bucket {
+                ids.heads.push(at as u32);
+            }
+        }
+        ids.heads.push(ids.words.len() as u32);
+        ids
+    }
+
     /// The words of every chunk, by id, with the sets of an id joined. The
     /// chunks are moved into a list of their exact total size one at a time,
     /// then sorted and joined in place, so the words are held about once.
@@ -874,7 +1065,7 @@ impl IdMasks {
         for chunk in chunks {
             words.extend_from_slice(&chunk);
         }
-        words.sort_unstable();
+        words.par_sort_unstable();
         let mut masks = table.masks();
         let mut kept = 0usize;
         for at in 0..words.len() {
@@ -893,23 +1084,18 @@ impl IdMasks {
             }
         }
         words.truncate(kept);
-        Ok(Self { words, masks })
+        Ok(Self::new(words, masks))
     }
 
-    /// `words`, ids in order and each once, given the set `numbers[i]`
-    /// instead of their own, in their own room.
-    fn in_place(
-        mut words: Vec<u64>,
-        numbers: &[AtomicU16],
-        table: &SetTable,
-    ) -> Result<Self, String> {
-        for (word, number) in words.iter_mut().zip(numbers) {
-            *word = Self::word(Self::id(*word), number.load(Relaxed))?;
-        }
-        Ok(Self {
-            words,
-            masks: table.masks(),
-        })
+    /// `ids`, in order and each once, with the sets `numbers`, made in the
+    /// list's own room.
+    fn in_place(ids: Vec<i64>, numbers: &[AtomicU16], table: &SetTable) -> Result<Self, String> {
+        let words = ids
+            .into_iter()
+            .enumerate()
+            .map(|(at, id)| Self::word(id, numbers[at].load(Relaxed)))
+            .collect::<Result<_, _>>()?;
+        Ok(Self::new(words, table.masks()))
     }
 
     fn len(&self) -> usize {
@@ -918,7 +1104,7 @@ impl IdMasks {
 
     /// The bytes it holds.
     fn bytes(&self) -> u64 {
-        (self.words.len() * 8 + self.masks.len() * 8) as u64
+        (self.words.len() * 8 + self.masks.len() * 8 + self.heads.len() * 4) as u64
     }
 
     /// Every shard of every id.
@@ -935,7 +1121,18 @@ impl IdMasks {
 
     /// The first position whose id is `id` or more.
     fn position(&self, id: i64) -> usize {
-        self.words.partition_point(|word| Self::id(*word) < id)
+        let (Some(first), true) = (self.words.first(), self.heads.len() > 1) else {
+            return self.words.partition_point(|word| Self::id(*word) < id);
+        };
+        let Ok(offset) = u64::try_from(id - Self::id(*first)) else {
+            return 0;
+        };
+        let bucket = usize::try_from(offset >> self.bucket_bits).unwrap_or(usize::MAX);
+        if bucket >= self.heads.len() - 1 {
+            return self.words.len();
+        }
+        let (low, high) = (self.heads[bucket] as usize, self.heads[bucket + 1] as usize);
+        low + self.words[low..high].partition_point(|word| Self::id(*word) < id)
     }
 
     /// The shards of `id`, from its first position.
@@ -948,6 +1145,193 @@ impl IdMasks {
 
     fn get(&self, id: i64) -> u64 {
         self.mask_from(self.position(id), id)
+    }
+}
+
+/// Adds `mask` to the set numbered in `slot`.
+fn join_set(
+    slot: &AtomicU16,
+    mask: u64,
+    table: &SetTable,
+    cache: &mut HashMap<u64, u16>,
+) -> Result<(), String> {
+    let number = table.number_cached(cache, mask)?;
+    let empty = table.number_cached(cache, 0)?;
+    let Err(mut current) = slot.compare_exchange(empty, number, Relaxed, Relaxed) else {
+        return Ok(());
+    };
+    while current != number {
+        let joined = table.mask(current) | mask;
+        let joined = table.number_cached(cache, joined)?;
+        match slot.compare_exchange(current, joined, Relaxed, Relaxed) {
+            Ok(_) => break,
+            Err(now) => current = now,
+        }
+    }
+    Ok(())
+}
+
+/// Adds the nodes of a way that goes to the shards `mask` to `needs`: each
+/// with those of the shards it is not in itself.
+fn push_needs(
+    node_ids: &[i64],
+    node_shards: &[Option<u16>],
+    mask: u64,
+    table: &SetTable,
+    cache: &mut HashMap<u64, u16>,
+    needs: &mut Vec<u64>,
+) -> Result<(), String> {
+    for (id, shard) in node_ids.iter().zip(node_shards) {
+        let foreign = shard.map_or(0, |shard| mask & !bit(shard));
+        if foreign != 0 {
+            needs.push(IdMasks::word(*id, table.number_cached(cache, foreign)?)?);
+        }
+    }
+    Ok(())
+}
+
+/// The shard sets of a window's ways in file order, by number: runs of ways
+/// in one set, as ways of nearby ids mostly lie in one shard.
+#[derive(Default)]
+struct SetRuns {
+    runs: Vec<(u16, u16)>,
+}
+
+impl SetRuns {
+    #[inline]
+    fn push(&mut self, number: u16) {
+        match self.runs.last_mut() {
+            Some((last, count)) if *last == number && *count < u16::MAX => *count += 1,
+            _ => self.runs.push((number, 1)),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        self.runs
+            .iter()
+            .flat_map(|(number, count)| std::iter::repeat_n(*number, usize::from(*count)))
+    }
+
+    fn bytes(&self) -> u64 {
+        size_of_val(&self.runs[..]) as u64
+    }
+}
+
+/// Area relation member ways kept with their refs from the first way pass:
+/// each the id's difference from the one before, the number of the set of
+/// shards it touches, and its refs as in the input.
+#[derive(Default)]
+struct KeptWays {
+    bytes: Vec<u8>,
+    last: i64,
+}
+
+impl KeptWays {
+    fn push(&mut self, id: i64, set: u16, refs: &[u8]) {
+        let out = &mut self.bytes;
+        split_encode::put_varint(out, split_encode::zigzag(id.wrapping_sub(self.last)));
+        split_encode::put_varint(out, u64::from(set));
+        split_encode::put_varint(out, refs.len() as u64);
+        out.extend_from_slice(refs);
+        self.last = id;
+    }
+
+    /// Calls `each` with every way of `bytes`.
+    fn read(
+        bytes: &[u8],
+        mut each: impl FnMut(i64, u16, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (mut at, mut id) = (0usize, 0i64);
+        while at < bytes.len() {
+            let mut next = || {
+                crate::wire::varint(bytes, &mut at).ok_or("a member way kept on disk is damaged")
+            };
+            id = id.wrapping_add(crate::wire::zigzag(next()?));
+            let (set, len) = (next()? as u16, next()? as usize);
+            let refs = bytes
+                .get(at..at + len)
+                .ok_or("a member way kept on disk is damaged")?;
+            at += len;
+            each(id, set, refs)?;
+        }
+        Ok(())
+    }
+}
+
+/// A file of what the windows of a pass keep for later, removed when
+/// dropped.
+struct Spill {
+    file: BufWriter<File>,
+    path: PathBuf,
+    /// Each window's length.
+    windows: Vec<usize>,
+}
+
+impl Spill {
+    fn create(path: PathBuf) -> Result<Self, String> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        Ok(Self {
+            file: BufWriter::with_capacity(SECTION_BUFFER, file),
+            path,
+            windows: Vec::new(),
+        })
+    }
+
+    fn push(&mut self, window: &[u8]) -> Result<(), String> {
+        self.windows.push(window.len());
+        self.file
+            .write_all(window)
+            .map_err(|error| format!("{}: {error}", self.path.display()))
+    }
+
+    fn bytes(&self) -> u64 {
+        self.windows.iter().map(|len| *len as u64).sum()
+    }
+
+    /// `work` on every window, on the rayon threads; the results in order.
+    fn read<T: Send>(
+        mut self,
+        work: impl Fn(&[u8]) -> Result<T, String> + Sync,
+    ) -> Result<Vec<T>, String> {
+        let fail = |error: std::io::Error| format!("{}: {error}", self.path.display());
+        self.file.flush().map_err(fail)?;
+        let mut end = 0u64;
+        let spans: Vec<(u64, usize)> = self
+            .windows
+            .iter()
+            .map(|len| {
+                let start = end;
+                end += *len as u64;
+                (start, *len)
+            })
+            .collect();
+        let file = self.file.get_ref();
+        spans
+            .par_iter()
+            .map_init(Vec::new, |buffer, (start, len)| {
+                buffer.resize(*len, 0);
+                let mut got = 0usize;
+                while got < *len {
+                    match read_at(file, &mut buffer[got..], start + got as u64).map_err(fail)? {
+                        0 => return Err(format!("{}: cut short", self.path.display())),
+                        read => got += read,
+                    }
+                }
+                work(buffer)
+            })
+            .collect()
+    }
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -1070,6 +1454,7 @@ fn for_windows<T: Send>(
     blobs: &[BlobLocation],
     size: usize,
     input: &Input<'_>,
+    keep: u64,
     work: impl Fn(usize, &[BlobLocation]) -> Result<T, String> + Sync,
     mut sink: impl FnMut(T) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -1133,7 +1518,6 @@ fn for_windows<T: Send>(
                             }
                             ask_ahead(number);
                             let outcome = work(number, windows[number]);
-                            input.release(windows[number]);
                             if results.send((number, outcome)).is_err() {
                                 break;
                             }
@@ -1146,6 +1530,7 @@ fn for_windows<T: Send>(
         // workers after their current window.
         let tickets = tickets;
         let mut waiting = std::collections::BTreeMap::new();
+        let mut release = Release::new(input, keep);
         let mut due = 0usize;
         while due < windows.len() {
             let (number, outcome) = result
@@ -1153,6 +1538,7 @@ fn for_windows<T: Send>(
                 .map_err(|_| "a split worker stopped".to_string())?;
             waiting.insert(number, outcome);
             while let Some(outcome) = waiting.remove(&due) {
+                release.window(windows[due]);
                 due += 1;
                 sink(outcome?)?;
                 let _ = tickets.send(());
@@ -1161,6 +1547,11 @@ fn for_windows<T: Send>(
         Ok(())
     })
 }
+
+/// How many ways' nodes are looked up in the node map at a time: enough that
+/// most lookups are fetched ahead ([`NodeMap::get_many`]), few enough that
+/// their ids and shards stay in the CPU's own cache.
+const LOOKUP_WAYS: usize = 512;
 
 /// The ways of a block in file order, from views or from the wire.
 #[derive(Clone, Copy)]
@@ -1178,13 +1569,55 @@ impl<'b, 'a> WayRef<'b, 'a> {
     }
 
     fn node_ids(&self, block: &Block<'a>, node_ids: &mut Vec<i64>) -> Result<(), String> {
+        node_ids.clear();
+        self.append_node_ids(block, node_ids)
+    }
+
+    /// The way's node ids, after those already in `node_ids`.
+    fn append_node_ids(&self, block: &Block<'a>, node_ids: &mut Vec<i64>) -> Result<(), String> {
         match self {
             Self::View(way) => {
-                block.way_node_ids(way, node_ids);
+                block.append_way_node_ids(way, node_ids);
                 Ok(())
             }
-            Self::Plain(way) => way.node_ids(node_ids),
+            Self::Plain(way) => append_refs(way.refs(), node_ids),
         }
+    }
+
+    /// The way's node refs as a packed list, its `node_ids` being decoded.
+    fn refs<'r>(&self, node_ids: &[i64], encoded: &'r mut Vec<u8>) -> &'r [u8]
+    where
+        'a: 'r,
+    {
+        match self {
+            Self::View(_) => {
+                split_encode::encode_refs(node_ids, encoded);
+                encoded
+            }
+            Self::Plain(way) => way.refs(),
+        }
+    }
+
+    /// The way's node refs as [`split_encode::encode_refs`] encodes them:
+    /// the input's own bytes, unless a number in them takes more bytes than
+    /// it needs.
+    fn encoded_refs<'r>(
+        &self,
+        block: &Block<'a>,
+        node_ids: &mut Vec<i64>,
+        encoded: &'r mut Vec<u8>,
+    ) -> Result<&'r [u8], String>
+    where
+        'a: 'r,
+    {
+        if let Self::Plain(way) = self
+            && crate::wire::shortest_varints(way.refs())
+        {
+            return Ok(way.refs());
+        }
+        self.node_ids(block, node_ids)?;
+        split_encode::encode_refs(node_ids, encoded);
+        Ok(encoded)
     }
 
     fn tags<'s>(&self, block: &'s Block<'a>, pairs: &mut Vec<TagPair<'s>>) -> Result<(), String> {
@@ -1327,26 +1760,13 @@ impl Drop for ReadAhead {
     }
 }
 
-#[cfg(unix)]
-fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::unix::fs::FileExt::read_at(file, buffer, at)
-}
-
-#[cfg(windows)]
-fn read_at(file: &File, buffer: &mut [u8], at: u64) -> std::io::Result<usize> {
-    std::os::windows::fs::FileExt::seek_read(file, buffer, at)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn read_at(_: &File, _: &mut [u8], _: u64) -> std::io::Result<usize> {
-    Ok(0)
-}
-
 /// The mapped input, read a window at a time.
 struct Input<'m> {
-    // Only `release` reads it, and only on Unix.
+    // Only `Release` reads these, and only on Unix.
     #[cfg_attr(not(unix), allow(dead_code))]
     map: &'m Mmap,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    file: &'m File,
     ahead: &'m ReadAhead,
 }
 
@@ -1364,24 +1784,98 @@ impl Input<'_> {
         let (start, len) = Self::span(window).unwrap_or((0, 0));
         self.ahead.ask(start as u64, (start + len) as u64, block)
     }
+}
 
-    /// Lets the kernel drop the mapped pages of blobs already read. Under a
-    /// cgroup memory limit smaller than the extract, the pages a process
-    /// still maps are reclaimed late, while the page cache they turn back
-    /// into goes first (Europe in 8 GiB: killed with 4.8 GB anonymous and
-    /// 3.3 GB of the input mapped).
-    fn release(&self, window: &[BlobLocation]) {
-        #[cfg(unix)]
-        if let Some((start, len)) = Self::span(window) {
-            // SAFETY: the mapping is private and never written, so a page
-            // dropped here is read back from the file if it is touched again.
-            let _ = unsafe {
-                self.map
-                    .unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, len)
-            };
+/// Lets the kernel drop the mapped pages of blobs already read, behind the
+/// oldest window still being worked on. Under a cgroup memory limit smaller
+/// than the extract, the pages a process still maps are reclaimed late,
+/// while the page cache they turn back into goes first (Europe in 8 GiB:
+/// killed with 4.8 GB anonymous and 3.3 GB of the input mapped).
+///
+/// A page fault maps the cached pages around it too, up to a whole large
+/// folio. Dropping each window as its worker finished left behind what a
+/// neighbour's faults mapped of it afterwards, some 50 KiB a window, for the
+/// rest of the split (Europe: 0.9 to 1.3 GiB at the peak, which with an
+/// index is in the first pass). So pages
+/// go a stretch at a time once every window up to its end is done, and each
+/// stretch starts [`RELEASE_OVERLAP`] before the last one's end.
+struct Release<'i, 'm> {
+    input: &'i Input<'m>,
+    /// The bytes of the pass still to be left in the page cache.
+    keep: u64,
+    /// The bytes of finished windows not yet dropped.
+    pending: Option<(usize, usize)>,
+}
+
+/// The input [`Release`] drops at a time.
+const RELEASE_STEP: usize = 32 << 20;
+/// How far before a fault the kernel may map: the largest folio, 2 MiB.
+const RELEASE_OVERLAP: usize = 2 << 20;
+
+impl<'i, 'm> Release<'i, 'm> {
+    fn new(input: &'i Input<'m>, keep: u64) -> Self {
+        Self {
+            input,
+            keep,
+            pending: None,
         }
-        #[cfg(not(unix))]
-        let _ = window;
+    }
+
+    /// Takes a window that is done with, as are all those before it.
+    fn window(&mut self, window: &[BlobLocation]) {
+        let Some((start, len)) = Input::span(window) else {
+            return;
+        };
+        let end = start + len;
+        let from = match self.pending {
+            // Windows follow each other in the file; a gap between them
+            // holds blobs this pass does not read.
+            Some((from, pending_end)) if start >= pending_end => from,
+            Some(_) => {
+                self.flush();
+                start.saturating_sub(RELEASE_OVERLAP)
+            }
+            None => start.saturating_sub(RELEASE_OVERLAP),
+        };
+        self.pending = Some((from, end));
+        if end - from >= RELEASE_STEP + RELEASE_OVERLAP {
+            self.flush();
+            self.pending = Some((end.saturating_sub(RELEASE_OVERLAP), end));
+        }
+    }
+
+    fn flush(&mut self) {
+        if let Some((start, end)) = self.pending.take() {
+            #[cfg(unix)]
+            {
+                // SAFETY: the mapping is private and never written, so a
+                // page dropped here is read back from the file if it is
+                // touched again.
+                let _ = unsafe {
+                    self.input.map.unchecked_advise_range(
+                        memmap2::UncheckedAdvice::DontNeed,
+                        start,
+                        end - start,
+                    )
+                };
+            }
+            #[cfg(not(unix))]
+            let _ = (start, end, self.input);
+            let len = (end - start) as u64;
+            if self.keep >= len {
+                self.keep -= len;
+            } else {
+                self.keep = 0;
+                drop_cache(self.input.file, start as u64, len);
+            }
+        }
+    }
+}
+
+impl Drop for Release<'_, '_> {
+    /// Drops the rest when the pass ends.
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -1530,6 +2024,126 @@ impl Drop for Consume<'_> {
     }
 }
 
+/// The page cache a split may count on, in bytes. The kernel keeps what was
+/// used last, which over an input larger than memory is never what the next
+/// pass starts with: it reads all of it again. So the splitter says what to
+/// keep, the ways between the two passes over them as far as they fit, and
+/// drops the rest behind it: the nodes and the shards it writes, which would
+/// push the ways out.
+///
+/// `None` when the input and the shards fit in memory together, and on
+/// systems other than Linux: the cache is left to the kernel.
+fn cache_budget(input_len: u64) -> Option<u64> {
+    let available = available_memory()?;
+    (input_len.saturating_mul(2) > available).then(|| available.saturating_sub(CACHE_RESERVE))
+}
+
+/// The memory [`cache_budget`] leaves to the splitter's own structures and to
+/// the shards on their way to the disk.
+const CACHE_RESERVE: u64 = 5 << 29;
+
+/// What the kernel could give to a program without swapping, in bytes.
+fn available_memory() -> Option<u64> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let kib: u64 = std::fs::read_to_string("/proc/meminfo")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    Some(kib << 10)
+}
+
+/// Drops a stretch of a file from the page cache, but for pages not written
+/// to the disk yet or still mapped.
+fn drop_cache(file: &File, start: u64, len: u64) {
+    #[cfg(target_os = "linux")]
+    if let (Ok(start), Ok(len)) = (libc::off_t::try_from(start), libc::off_t::try_from(len)) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: a plain system call on a descriptor this function borrows,
+        // and only a hint to the kernel.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), start, len, libc::POSIX_FADV_DONTNEED) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, start, len);
+}
+
+/// Has a stretch of a file written to the disk: starts that, or with `wait`
+/// sees it done.
+fn write_out(file: &File, start: u64, len: u64, wait: bool) {
+    #[cfg(target_os = "linux")]
+    if let (Ok(start), Ok(len)) = (libc::off64_t::try_from(start), libc::off64_t::try_from(len)) {
+        use std::os::fd::AsRawFd;
+        let flags = if wait {
+            libc::SYNC_FILE_RANGE_WAIT_BEFORE
+                | libc::SYNC_FILE_RANGE_WRITE
+                | libc::SYNC_FILE_RANGE_WAIT_AFTER
+        } else {
+            libc::SYNC_FILE_RANGE_WRITE
+        };
+        // SAFETY: as in `drop_cache`; an error is met again by the write
+        // that follows or the kernel's own writing.
+        unsafe { libc::sync_file_range(file.as_raw_fd(), start, len, flags) };
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (file, start, len, wait);
+}
+
+/// Writes the shard files out behind the splitter and drops them from the
+/// page cache, on a thread of its own ([`cache_budget`]).
+struct WriteBehind {
+    written: Option<crossbeam_channel::Sender<(usize, u64, u64)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// How much of a shard file is written out at a time.
+const WRITE_BEHIND_STEP: u64 = 4 << 20;
+/// How much is on its way to the disk before the oldest is waited for.
+const WRITE_BEHIND_DEPTH: u64 = 256 << 20;
+
+impl WriteBehind {
+    fn new(files: Vec<File>) -> Result<Self, String> {
+        let (written, stretches) = crossbeam_channel::unbounded::<(usize, u64, u64)>();
+        let thread = std::thread::Builder::new()
+            .name("split-write-behind".into())
+            .spawn(move || {
+                let mut going = std::collections::VecDeque::new();
+                let mut depth = 0u64;
+                for (file, start, len) in stretches {
+                    write_out(&files[file], start, len, false);
+                    going.push_back((file, start, len));
+                    depth += len;
+                    while depth > WRITE_BEHIND_DEPTH
+                        && let Some((file, start, len)) = going.pop_front()
+                    {
+                        write_out(&files[file], start, len, true);
+                        drop_cache(&files[file], start, len);
+                        depth -= len;
+                    }
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            written: Some(written),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for WriteBehind {
+    fn drop(&mut self) {
+        self.written = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
@@ -1668,64 +2282,68 @@ fn relation_members<'s>(
 type ShardFrames = Vec<Vec<Vec<u8>>>;
 
 /// Each shard file's write buffer. Frames are written whole, a block's
-/// worth or less, so a small buffer costs no more writes; two sections are
-/// open at once while the relations are written, 64 files each.
+/// worth or less, so a small buffer costs no more writes.
 const SECTION_BUFFER: usize = 256 << 10;
 
 /// One file per shard, buffered.
 struct Section {
     files: Vec<BufWriter<File>>,
     paths: Vec<PathBuf>,
+    behind: Option<WriteBehind>,
+    /// Each file's bytes given to its buffer, and to `behind`.
+    sizes: Vec<(u64, u64)>,
 }
 
 impl Section {
-    fn create(paths: Vec<PathBuf>) -> Result<Self, String> {
+    fn create(paths: Vec<PathBuf>, write_behind: bool) -> Result<Self, String> {
         let mut files = Vec::new();
         for path in &paths {
             let file =
                 File::create(path).map_err(|error| format!("{}: {error}", path.display()))?;
             files.push(BufWriter::with_capacity(SECTION_BUFFER, file));
         }
-        Ok(Self { files, paths })
+        let behind = if write_behind {
+            let files = files
+                .iter()
+                .map(|file| file.get_ref().try_clone())
+                .collect::<Result<_, _>>()
+                .map_err(|error| error.to_string())?;
+            Some(WriteBehind::new(files)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            sizes: vec![(0, 0); files.len()],
+            files,
+            paths,
+            behind,
+        })
     }
 
     fn write(&mut self, frames: ShardFrames) -> Result<(), String> {
         for (shard, frames) in frames.into_iter().enumerate() {
             for frame in frames {
-                self.files[shard]
-                    .write_all(&frame)
-                    .map_err(|error| error.to_string())?;
+                self.write_frame(shard, &frame)?;
+            }
+            if let Some(written) = self.behind.as_ref().and_then(|b| b.written.as_ref()) {
+                let (size, sent) = &mut self.sizes[shard];
+                // What the buffer still holds is not in the file yet.
+                let whole = (*size - self.files[shard].buffer().len() as u64) / WRITE_BEHIND_STEP
+                    * WRITE_BEHIND_STEP;
+                if whole > *sent {
+                    let _ = written.send((shard, *sent, whole - *sent));
+                    *sent = whole;
+                }
             }
         }
         Ok(())
     }
 
-    /// Appends `paths[shard]` to each shard's file and removes it.
-    ///
-    /// Read in long requests through a buffer rather than copied by the
-    /// kernel (`copy_file_range`): the kernel's copy reads the source a
-    /// readaround (128 KiB) at a time, and the source, written two passes
-    /// earlier, is mostly out of the page cache again by now (Germany on a
-    /// disk capped at 1000 operations a second: a join of 19 s).
-    fn append_all(&mut self, paths: &[PathBuf]) -> Result<(), String> {
-        let mut buffer = vec![0u8; READ_AHEAD_CHUNK as usize];
-        for (file, path) in self.files.iter_mut().zip(paths) {
-            file.flush().map_err(|error| error.to_string())?;
-            let mut source =
-                File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
-            loop {
-                let read = std::io::Read::read(&mut source, &mut buffer)
-                    .map_err(|error| format!("{}: {error}", path.display()))?;
-                if read == 0 {
-                    break;
-                }
-                file.get_mut()
-                    .write_all(&buffer[..read])
-                    .map_err(|error| error.to_string())?;
-            }
-            std::fs::remove_file(path).map_err(|error| error.to_string())?;
-        }
-        Ok(())
+    fn write_frame(&mut self, shard: usize, frame: &[u8]) -> Result<(), String> {
+        self.sizes[shard].0 += frame.len() as u64;
+        self.files[shard]
+            .write_all(frame)
+            .map_err(|error| error.to_string())
     }
 
     /// Flushes every file; returns their paths and sizes.
@@ -1813,6 +2431,23 @@ pub fn split_pbf_with_index(
     split(input, dir, options, false, Some(prepared), progress)
 }
 
+/// [`split_pbf_consuming`] with the input's [`PreparedIndex`] at hand: reads
+/// the input no more than [`split_pbf_with_index`] does, and gives its disk
+/// back as it goes. The output is the same, byte for byte.
+///
+/// **The input is destroyed**, as by [`split_pbf_consuming`], and the index
+/// is of no use after it.
+pub fn split_pbf_consuming_with_index(
+    input: &Path,
+    dir: &Path,
+    options: &SplitOptions,
+    prepared: &PreparedIndex,
+    progress: impl FnMut(&str),
+) -> Result<SplitReport, String> {
+    let consume = !options.dry_run;
+    split(input, dir, options, consume, Some(prepared), progress)
+}
+
 fn split(
     input: &Path,
     dir: &Path,
@@ -1875,14 +2510,18 @@ fn split(
     let mut consume = Consume::new(punch_file, index.data_blobs())?;
     let input = Input {
         map: &map,
+        file: &file,
         ahead: &ahead,
     };
+    // Whether the page cache cannot hold the input and the shards.
+    let tight = cache_budget(index.file_len()).is_some();
+    let nothing = if tight { 0 } else { u64::MAX };
     let map = &map[..];
     // A file not declared sorted (openstreetmap.fr extracts) has every blob
     // looked at in the first pass; a sorted one only its node and relation
     // blobs.
     let classified = summary.method != crate::blob_index::ClassifyMethod::Assumed;
-    let first_blobs: Vec<BlobLocation> = if classified {
+    let mut first_blobs: Vec<BlobLocation> = if classified {
         index
             .blobs_containing_any(&[ObjectKind::Node, ObjectKind::Relation])
             .copied()
@@ -1941,10 +2580,37 @@ fn split(
     let mut node_map = NodeMapBuilder::new();
     let mut run_shard: Option<u16> = None;
     let mut lists: [Vec<BlobLocation>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    // With the nodes' cells in the index, only the relations are read, and
+    // the index says what each blob holds.
+    let cells = prepared.and_then(|prepared| {
+        let cells = prepared.node_cells()?;
+        layout
+            .cuts_between_cells()
+            .then_some((cells, prepared.facts()))
+    });
+    let read_nodes = cells.is_none();
+    if let Some((cells, facts)) = cells {
+        (node_map, report.nodes) = node_map_from_cells(cells, locator)?;
+        for location in &first_blobs {
+            let contents = facts[location.index].contents;
+            let kinds = [
+                contents.has_nodes,
+                contents.has_ways,
+                contents.has_relations,
+            ];
+            for (list, holds) in lists.iter_mut().zip(kinds) {
+                if holds {
+                    list.push(*location);
+                }
+            }
+        }
+        first_blobs = lists[2].clone();
+    }
     for_windows(
         &first_blobs,
         WINDOW,
         &input,
+        if read_nodes { nothing } else { u64::MAX },
         |_, window| {
             let mut out = FirstWindow::default();
             let mut inflater = flate2::Decompress::new(true);
@@ -1983,15 +2649,17 @@ fn split(
                         }
                     };
                     kinds[1] |= view.is_some_and(|view| !view.ways.is_empty());
-                    for_each_node(&block, group, false, &mut pairs, |node, _, _| {
-                        kinds[0] = true;
-                        out.nodes += 1;
-                        let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
-                        if out.runs.last().is_none_or(|last| last.1 != shard) {
-                            out.runs.push((node.id, shard));
-                        }
-                        Ok(())
-                    })?;
+                    if read_nodes {
+                        for_each_node(&block, group, false, &mut pairs, |node, _, _| {
+                            kinds[0] = true;
+                            out.nodes += 1;
+                            let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
+                            if out.runs.last().is_none_or(|last| last.1 != shard) {
+                                out.runs.push((node.id, shard));
+                            }
+                            Ok(())
+                        })?;
+                    }
                     for relation in view.iter().flat_map(|view| view.relations.iter()) {
                         kinds[2] = true;
                         block.tag_pairs(&relation.keys, &relation.vals, &mut pairs)?;
@@ -2021,7 +2689,7 @@ fn split(
             Ok((window.to_vec(), out))
         },
         |(window, out)| {
-            for (location, kinds) in window.iter().zip(&out.kinds) {
+            for (location, kinds) in window.iter().zip(&out.kinds).filter(|_| read_nodes) {
                 for kind in 0..3 {
                     if kinds[kind] {
                         lists[kind].push(*location);
@@ -2052,11 +2720,11 @@ fn split(
     }
     let node_map = node_map.finish();
     let mut area_ways = area_ways.into_vec();
-    area_ways.sort_unstable();
+    area_ways.par_sort_unstable();
     let mut area_nodes = area_nodes.into_vec();
     area_nodes.sort_unstable();
     let mut member_ways = member_ways.into_vec();
-    member_ways.sort_unstable();
+    member_ways.par_sort_unstable();
     member_ways.dedup();
     let relation_ids = relation_ids.into_vec();
     let relation_area = relation_area.into_vec();
@@ -2066,58 +2734,140 @@ fn split(
     report.node_runs = node_map.runs;
     lap(&mut report, "nodes and relations: map");
 
-    // Pass 3: ways. Each area relation's shards, from its member ways'.
+    // Pass 2: ways. The shards each way touches, and so each area relation's
+    // shards; and the nodes each shard needs from other shards for its ways.
+    // The ways an area relation's shards must have to complete it are known
+    // only once all the ways are seen, so the member ways' refs are kept in
+    // a file for the needs of those.
     progress("ways: shards");
     let mut relation_masks = vec![0u64; relation_ids.len()];
-    let area_ways_owned = area_ways;
-    let area_ways = &area_ways_owned;
+    let set_table = SetTable::new();
+    let empty_set = set_table.number(0)?;
     let node_map = &node_map;
+    let mut need_chunks: Vec<Vec<u64>> = Vec::new();
+    // Each relation member way's shards, as a set number by its place in
+    // `member_ways`: written straight into place by the windows, rather
+    // than gathered as words of their own (Europe: 96 MiB, not 384).
+    let member_numbers: Vec<AtomicU16> = (0..member_ways.len())
+        .map(|_| AtomicU16::new(empty_set))
+        .collect();
+    // The shards each window's ways touch, in file order.
+    let mut way_sets: Vec<SetRuns> = Vec::new();
+    let mut kept_refs = Spill::create(dir.join(".member-way-refs"))?;
+    struct TouchedWindow {
+        /// Area relations, and the shards of a member way of each.
+        areas: Vec<(u32, u64)>,
+        sets: SetRuns,
+        needs: Vec<u64>,
+        kept: KeptWays,
+        ways: u64,
+        crossing: u64,
+    }
+    let ways_kept = cache_budget(index.file_len()).map_or(u64::MAX, |budget| {
+        let relations: u64 = relation_blobs
+            .iter()
+            .map(|b| u64::from(b.payload_len))
+            .sum();
+        budget.saturating_sub(relations)
+    });
     for_windows(
         &way_blobs,
         WINDOW,
         &input,
+        ways_kept,
         |_, window| {
-            let mut out: Vec<(u32, u64)> = Vec::new();
-            let mut ways = 0u64;
+            let mut out = TouchedWindow {
+                areas: Vec::new(),
+                sets: SetRuns::default(),
+                needs: Vec::new(),
+                kept: KeptWays::default(),
+                ways: 0,
+                crossing: 0,
+            };
             let mut node_ids = Vec::new();
             let mut node_shards = Vec::new();
+            let mut set_cache: HashMap<u64, u16> = HashMap::default();
             let mut inflater = flate2::Decompress::new(true);
-            let mut area_at = 0usize;
+            let (mut member_at, mut area_at) = (0usize, 0usize);
             let mut buffer = BlockBuffer::new();
+            let mut refs = Vec::new();
             for location in window {
                 let bytes = buffer.read(map, location, &mut inflater)?;
                 let block = Block::decode_with(bytes, Decoding::Wire)?;
-                for way in ways_of(&block) {
-                    ways += 1;
-                    // Only area relation member ways matter here; the
-                    // write pass counts the ways that cross.
-                    let id = way.id();
-                    let first = seek(area_ways, &mut area_at, id, |w| MemberOf::way(*w));
-                    if area_ways.get(first).is_none_or(|w| MemberOf::way(*w) != id) {
-                        continue;
+                let mut ways = ways_of(&block);
+                let mut batch = Vec::with_capacity(LOOKUP_WAYS);
+                loop {
+                    batch.clear();
+                    node_ids.clear();
+                    for way in ways.by_ref().take(LOOKUP_WAYS) {
+                        way.append_node_ids(&block, &mut node_ids)?;
+                        batch.push((way, node_ids.len()));
                     }
-                    way.node_ids(&block, &mut node_ids)?;
+                    if batch.is_empty() {
+                        break;
+                    }
                     node_map.get_many(&node_ids, &mut node_shards);
-                    let mask = node_shards
-                        .iter()
-                        .flatten()
-                        .fold(0u64, |mask, shard| mask | bit(*shard));
-                    for word in area_ways[first..]
-                        .iter()
-                        .take_while(|w| MemberOf::way(**w) == id)
-                    {
-                        out.push((MemberOf::relation(*word), mask));
+                    let mut start = 0;
+                    for (way, end) in &batch {
+                        let (node_ids, node_shards) =
+                            (&node_ids[start..*end], &node_shards[start..*end]);
+                        start = *end;
+                        out.ways += 1;
+                        let id = way.id();
+                        let touched = node_shards
+                            .iter()
+                            .flatten()
+                            .fold(0u64, |mask, shard| mask | bit(*shard));
+                        let number = set_table.number_cached(&mut set_cache, touched)?;
+                        out.sets.push(number);
+                        if touched & touched.wrapping_sub(1) != 0 {
+                            out.crossing += 1;
+                            push_needs(
+                                node_ids,
+                                node_shards,
+                                touched,
+                                &set_table,
+                                &mut set_cache,
+                                &mut out.needs,
+                            )?;
+                        }
+                        let position = seek(&member_ways, &mut member_at, id, |way| *way);
+                        if member_ways.get(position) != Some(&id) {
+                            continue;
+                        }
+                        join_set(
+                            &member_numbers[position],
+                            touched,
+                            &set_table,
+                            &mut set_cache,
+                        )?;
+                        let first = seek(&area_ways, &mut area_at, id, |w| MemberOf::way(*w));
+                        let mut in_area = false;
+                        for word in area_ways[first..]
+                            .iter()
+                            .take_while(|w| MemberOf::way(**w) == id)
+                        {
+                            in_area = true;
+                            out.areas.push((MemberOf::relation(*word), touched));
+                        }
+                        if in_area {
+                            out.kept.push(id, number, way.refs(node_ids, &mut refs));
+                        }
                     }
                 }
             }
-            Ok((out, ways))
+            out.sets.runs.shrink_to_fit();
+            Ok(out)
         },
-        |(out, ways)| {
-            report.ways += ways;
-            for (relation, mask) in out {
+        |out| {
+            report.ways += out.ways;
+            report.ways_crossing += out.crossing;
+            for (relation, mask) in out.areas {
                 relation_masks[relation as usize] |= mask;
             }
-            Ok(())
+            way_sets.push(out.sets);
+            need_chunks.push(out.needs);
+            kept_refs.push(&out.kept.bytes)
         },
     )?;
     report.area_relations_crossing = relation_masks
@@ -2127,197 +2877,64 @@ fn split(
         .count() as u64;
     lap(&mut report, "ways: shards");
 
-    // The relation member ways, each a word with the set of shards its
-    // area relations span (empty for a way in none): one list for the ways
-    // write to look a way up in, where it searched two, and the area
-    // relation member ways (Europe: 630 MiB) let go before it.
-    let set_table = SetTable::new();
-    let area_way_count = area_ways_owned.len();
-    let member_way_count = member_ways.len();
-    {
-        let mut cache: HashMap<u64, u16> = HashMap::default();
-        let mut next = 0usize;
-        for slot in member_ways.iter_mut() {
-            let id = *slot;
-            while area_ways_owned
-                .get(next)
-                .is_some_and(|w| MemberOf::way(*w) < id)
-            {
-                next += 1;
-            }
-            let mut completes = 0u64;
-            while let Some(word) = area_ways_owned
-                .get(next)
-                .filter(|w| MemberOf::way(**w) == id)
-            {
-                completes |= relation_masks[MemberOf::relation(*word) as usize];
-                next += 1;
-            }
-            let number = set_table.number_cached(&mut cache, completes)?;
-            // The word's bits, in the list's own room.
-            *slot = IdMasks::word(id, number)? as i64;
-        }
-    }
-    drop(area_ways_owned);
-    let member_words: Vec<u64> = member_ways.into_iter().map(|word| word as u64).collect();
-    let completions = set_table.masks();
-
-    // Pass 4: ways again, written. Records the nodes each shard needs from
-    // other shards and the shards of every relation member way.
-    progress("ways: write");
-    let mut ways_section = Section::create(
-        (0..shards)
-            .map(|shard| dir.join(format!(".shard-{shard:02}.ways")))
-            .collect(),
-    )?;
-    let mut need_chunks: Vec<Vec<u64>> = Vec::new();
-    // Each relation member way's shards, as a set number by its place in
-    // `member_words`: written straight into place by the windows, rather
-    // than gathered as words of their own (Europe: 96 MiB, not 384).
-    let empty_set = set_table.number(0)?;
-    let member_numbers: Vec<AtomicU16> = (0..member_words.len())
-        .map(|_| AtomicU16::new(empty_set))
-        .collect();
-    let member_numbers_ref = &member_numbers;
-    let set_table_ref = &set_table;
-    let member_words_ref = &member_words;
-    let completions_ref = &completions;
-    // The last pass over the way blobs.
-    consume.keep(&[&node_blobs, &relation_blobs]);
-    let mut consumed = way_blobs.chunks(WINDOW);
-    struct WaysWindow {
-        frames: ShardFrames,
-        needs: Vec<u64>,
-        written: Vec<u64>,
-        extra: u64,
-        for_relations: u64,
-        crossing: u64,
-    }
-    for_windows(
-        &way_blobs,
-        WINDOW,
-        &input,
-        |_, window| {
-            let bytes = inflate_window(map, window)?;
-            let blocks = bytes
+    // The member ways that go to more shards than they touch, to complete
+    // an area relation: each a word with the shards of its area relations.
+    // Their nodes are needed in all of them.
+    progress("ways: relation needs");
+    let kept_bytes = kept_refs.bytes();
+    let touched_sets = set_table.masks();
+    let completed = kept_refs.read(|kept| {
+        let mut set_cache: HashMap<u64, u16> = HashMap::default();
+        let (mut member_at, mut area_at) = (0usize, 0usize);
+        let mut node_ids = Vec::new();
+        let mut node_shards = Vec::new();
+        let mut words = Vec::new();
+        let mut needs = Vec::new();
+        KeptWays::read(kept, |id, set, refs| {
+            let touched = touched_sets[usize::from(set)];
+            let first = seek(&area_ways, &mut area_at, id, |w| MemberOf::way(*w));
+            let completes = area_ways[first..]
                 .iter()
-                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::Wire))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut framer = Framer::new(compression);
-            let mut encoders: Vec<ShardEncoder<'_>> =
-                (0..shards).map(|_| ShardEncoder::new(Kind::Ways)).collect();
-            let mut out = WaysWindow {
-                frames: Vec::new(),
-                needs: Vec::new(),
-                written: vec![0; shards],
-                extra: 0,
-                for_relations: 0,
-                crossing: 0,
-            };
-            let mut node_ids: Vec<i64> = Vec::new();
-            let mut node_shards: Vec<Option<u16>> = Vec::new();
-            let mut set_cache: HashMap<u64, u16> = HashMap::default();
-            let mut pairs = Vec::new();
-            let mut tags = Vec::new();
-            let mut refs = Vec::new();
-            let mut member_at = 0usize;
-            for block in &blocks {
-                for way in ways_of(block) {
-                    let way_id = way.id();
-                    way.node_ids(block, &mut node_ids)?;
-                    node_map.get_many(&node_ids, &mut node_shards);
-                    let touched = node_shards
-                        .iter()
-                        .flatten()
-                        .fold(0u64, |mask, shard| mask | bit(*shard));
-                    let position = seek(member_words_ref, &mut member_at, way_id, |w| {
-                        IdMasks::id(*w)
-                    });
-                    let member = member_words_ref
-                        .get(position)
-                        .filter(|word| IdMasks::id(**word) == way_id);
-                    let completes =
-                        member.map_or(0, |word| completions_ref[(word & 0xFFFF) as usize]);
-                    if touched.count_ones() > 1 {
-                        out.crossing += 1;
-                    }
-                    let mask = touched | completes;
-                    if mask == 0 {
-                        continue;
-                    }
-                    out.extra += u64::from(mask.count_ones() - 1);
-                    out.for_relations += u64::from((completes & !touched).count_ones());
-                    for (id, shard) in node_ids.iter().zip(&node_shards) {
-                        let foreign = match shard {
-                            Some(shard) => mask & !bit(*shard),
-                            None => 0,
-                        };
-                        if foreign != 0 {
-                            let number = set_table_ref.number_cached(&mut set_cache, foreign)?;
-                            out.needs.push(IdMasks::word(*id, number)?);
-                        }
-                    }
-                    if member.is_some() {
-                        let number = set_table_ref.number_cached(&mut set_cache, mask)?;
-                        let slot = &member_numbers_ref[position];
-                        if let Err(mut current) =
-                            slot.compare_exchange(empty_set, number, Relaxed, Relaxed)
-                        {
-                            // The way came before (a file holding it twice):
-                            // its shards are joined.
-                            loop {
-                                let masks = set_table_ref.masks();
-                                let joined = set_table_ref.number_cached(
-                                    &mut set_cache,
-                                    masks[usize::from(current)] | mask,
-                                )?;
-                                match slot.compare_exchange(current, joined, Relaxed, Relaxed) {
-                                    Ok(_) => break,
-                                    Err(now) => current = now,
-                                }
-                            }
-                        }
-                    }
-                    for shard in each(mask) {
-                        out.written[shard] += 1;
-                    }
-                    if options.dry_run {
-                        continue;
-                    }
-                    way.tags(block, &mut pairs)?;
-                    split_encode::normalize_tags(&pairs, Repeat::FirstWins, &mut tags);
-                    split_encode::encode_refs(&node_ids, &mut refs);
-                    for shard in each(mask) {
-                        encoders[shard].way(&mut framer, way_id, &tags, &refs)?;
-                    }
-                }
+                .take_while(|w| MemberOf::way(**w) == id)
+                .fold(0u64, |mask, word| {
+                    mask | relation_masks[MemberOf::relation(*word) as usize]
+                });
+            if completes & !touched == 0 {
+                return Ok(());
             }
-            out.frames = encoders
-                .iter_mut()
-                .map(|encoder| encoder.finish(&mut framer))
-                .collect::<Result<_, _>>()?;
-            Ok(out)
-        },
-        |out| {
-            ways_section.write(out.frames)?;
-            consume.window(consumed.next().unwrap_or_default());
-            need_chunks.push(out.needs);
-            for (shard, written) in out.written.iter().enumerate() {
-                report.shards[shard].ways += written;
-            }
-            report.way_copies_extra += out.extra;
-            report.way_copies_for_relations += out.for_relations;
-            report.ways_crossing += out.crossing;
-            Ok(())
-        },
-    )?;
-    let ways_paths: Vec<PathBuf> = ways_section
-        .finish()?
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
-    // The relation member ways are not looked at again.
-    let member_way_masks = IdMasks::in_place(member_words, &member_numbers, &set_table)?;
+            let number = set_table.number_cached(&mut set_cache, completes)?;
+            words.push(IdMasks::word(id, number)?);
+            let position = seek(&member_ways, &mut member_at, id, |way| *way);
+            join_set(
+                &member_numbers[position],
+                completes,
+                &set_table,
+                &mut set_cache,
+            )?;
+            decode_refs(refs, &mut node_ids)?;
+            node_map.get_many(&node_ids, &mut node_shards);
+            push_needs(
+                &node_ids,
+                &node_shards,
+                touched | completes,
+                &set_table,
+                &mut set_cache,
+                &mut needs,
+            )
+        })?;
+        Ok((words, needs))
+    })?;
+    let area_way_count = area_ways.len();
+    drop(area_ways);
+    let mut completed_words = Vec::new();
+    for (words, needs) in completed {
+        completed_words.extend(words);
+        need_chunks.push(needs);
+    }
+    completed_words.sort_unstable();
+    completed_words.dedup();
+    let member_way_count = member_ways.len();
+    let member_way_masks = IdMasks::in_place(member_ways, &member_numbers, &set_table)?;
     let member_numbers_bytes = (member_numbers.len() * 2) as u64;
     drop(member_numbers);
     // Area relation member nodes go to every shard of the relation.
@@ -2330,8 +2947,7 @@ fn split(
     }
     need_chunks.push(area_node_needs);
     let needs = IdMasks::from_chunks(need_chunks, &set_table)?;
-    consume.flush();
-    lap(&mut report, "ways: write");
+    let set_masks = set_table.masks();
     {
         let size = |len: usize, each: usize| (len * each) as u64;
         report.held = vec![
@@ -2348,116 +2964,209 @@ fn split(
                 "relation ids, index and shards".into(),
                 size(relation_ids.len(), 8 + 1 + 8 + 16),
             ),
+            (
+                "way shards".into(),
+                way_sets.iter().map(SetRuns::bytes).sum(),
+            ),
+            (
+                "ways completing relations".into(),
+                size(completed_words.len(), 8),
+            ),
+            ("area relation member way refs, on disk".into(), kept_bytes),
         ];
     }
-    if options.dry_run {
-        report.node_copies_extra = needs.pairs();
-        for path in ways_paths {
-            let _ = std::fs::remove_file(path);
+    lap(&mut report, "ways: relation needs");
+
+    // Pass 3: nodes again, written to their shard and the shards needing
+    // them, after the shard files' headers. A dry run writes nothing.
+    let mut shard_files = None;
+    if !options.dry_run {
+        progress("nodes: write");
+        let mut files = Section::create(
+            (0..shards)
+                .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
+                .collect(),
+            tight,
+        )?;
+        for (shard, area) in boxes.iter().enumerate() {
+            let header = shard_header(index.header(), Some(*area));
+            let blob = Blob {
+                raw_size: None,
+                data: Some(BlobData::Raw(encode_header(&header))),
+            };
+            files.write_frame(shard, &frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))?;
         }
-        return Ok(report);
+        let needs_ref = &needs;
+        // The last pass over the node blobs.
+        consume.keep(&[&way_blobs, &relation_blobs]);
+        let mut consumed = node_blobs.chunks(WINDOW);
+        for_windows(
+            &node_blobs,
+            WINDOW,
+            &input,
+            nothing,
+            |_, window| {
+                let bytes = inflate_window(map, window)?;
+                // The nodes write wants no ways (an unsorted file's node blobs
+                // may hold some).
+                let blocks = bytes
+                    .iter()
+                    .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::WireWithoutWays))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut framer = Framer::new(compression);
+                let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
+                    .map(|_| ShardEncoder::new(Kind::Nodes))
+                    .collect();
+                let mut own = vec![0u64; shards];
+                let mut foreign = vec![0u64; shards];
+                let mut at: Option<usize> = None;
+                let mut pairs = Vec::new();
+                let mut tags = Vec::new();
+                let mut near = NearLocator::new(locator);
+                for block in &blocks {
+                    for group in block.each_group() {
+                        for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
+                            let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
+                            let mut position =
+                                *at.get_or_insert_with(|| needs_ref.position(node.id));
+                            while position < needs_ref.len() && needs_ref.id_at(position) < node.id
+                            {
+                                position += 1;
+                            }
+                            at = Some(position);
+                            let need = needs_ref.mask_from(position, node.id) & !bit(shard);
+                            own[usize::from(shard)] += 1;
+                            split_encode::normalize_tags(pairs, repeat, &mut tags);
+                            let (id, lat, lon) = (node.id, node.decimicro_lat, node.decimicro_lon);
+                            for other in each(need) {
+                                foreign[other] += 1;
+                                encoders[other].node(&mut framer, id, lat, lon, &tags)?;
+                            }
+                            encoders[usize::from(shard)].node(&mut framer, id, lat, lon, &tags)
+                        })?;
+                    }
+                }
+                let frames = encoders
+                    .iter_mut()
+                    .map(|encoder| encoder.finish(&mut framer))
+                    .collect::<Result<ShardFrames, _>>()?;
+                Ok((frames, own, foreign))
+            },
+            |(frames, own, foreign)| {
+                files.write(frames)?;
+                consume.window(consumed.next().unwrap_or_default());
+                for shard in 0..shards {
+                    report.shards[shard].nodes_own += own[shard];
+                    report.shards[shard].nodes_foreign += foreign[shard];
+                    report.node_copies_extra += foreign[shard];
+                }
+                Ok(())
+            },
+        )?;
+        consume.flush();
+        lap(&mut report, "nodes: write");
+        shard_files = Some(files);
     }
 
-    // Pass 5: nodes again, written to their shard and the shards needing
-    // them, straight into the shard files after their headers.
-    progress("nodes: write");
-    let mut shard_files = Section::create(
-        (0..shards)
-            .map(|shard| dir.join(format!("shard-{shard:02}.osm.pbf")))
-            .collect(),
-    )?;
-    for (shard, area) in boxes.iter().enumerate() {
-        let header = shard_header(index.header(), Some(*area));
-        let blob = Blob {
-            raw_size: None,
-            data: Some(BlobData::Raw(encode_header(&header))),
-        };
-        shard_files.files[shard]
-            .write_all(&frame_blob(BLOB_TYPE_HEADER, &blob.encode_to_vec()))
-            .map_err(|error| error.to_string())?;
-    }
-    let needs_ref = &needs;
-    // The last pass over the node blobs.
+    // Pass 4: ways again, written after the nodes.
+    progress("ways: write");
+    // The last pass over the way blobs.
     consume.keep(&[&relation_blobs]);
-    let mut consumed = node_blobs.chunks(WINDOW);
+    let mut consumed = way_blobs.chunks(WINDOW);
+    let (way_sets, completed_words, set_masks) = (&way_sets, &completed_words, &set_masks);
+    struct WaysWindow {
+        frames: ShardFrames,
+        written: Vec<u64>,
+        extra: u64,
+        for_relations: u64,
+    }
     for_windows(
-        &node_blobs,
+        &way_blobs,
         WINDOW,
         &input,
-        |_, window| {
+        nothing,
+        |number, window| {
             let bytes = inflate_window(map, window)?;
-            // The nodes write wants no ways (an unsorted file's node blobs
-            // may hold some).
             let blocks = bytes
                 .iter()
-                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::WireWithoutWays))
+                .map(|bytes| Block::decode_with(bytes.bytes(), Decoding::Wire))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut framer = Framer::new(compression);
-            let mut encoders: Vec<ShardEncoder<'_>> = (0..shards)
-                .map(|_| ShardEncoder::new(Kind::Nodes))
-                .collect();
-            let mut own = vec![0u64; shards];
-            let mut foreign = vec![0u64; shards];
-            let mut at: Option<usize> = None;
+            let mut encoders: Vec<ShardEncoder<'_>> =
+                (0..shards).map(|_| ShardEncoder::new(Kind::Ways)).collect();
+            let mut out = WaysWindow {
+                frames: Vec::new(),
+                written: vec![0; shards],
+                extra: 0,
+                for_relations: 0,
+            };
+            let mut sets = way_sets[number].iter();
+            let mut node_ids: Vec<i64> = Vec::new();
             let mut pairs = Vec::new();
             let mut tags = Vec::new();
-            let mut near = NearLocator::new(locator);
+            let mut refs = Vec::new();
+            let mut completed_at = 0usize;
             for block in &blocks {
-                for group in block.each_group() {
-                    for_each_node(block, group, true, &mut pairs, |node, pairs, repeat| {
-                        let shard = near.shard(node.decimicro_lat, node.decimicro_lon);
-                        let mut position = *at.get_or_insert_with(|| needs_ref.position(node.id));
-                        while position < needs_ref.len() && needs_ref.id_at(position) < node.id {
-                            position += 1;
-                        }
-                        at = Some(position);
-                        let need = needs_ref.mask_from(position, node.id) & !bit(shard);
-                        own[usize::from(shard)] += 1;
-                        split_encode::normalize_tags(pairs, repeat, &mut tags);
-                        let (id, lat, lon) = (node.id, node.decimicro_lat, node.decimicro_lon);
-                        for other in each(need) {
-                            foreign[other] += 1;
-                            encoders[other].node(&mut framer, id, lat, lon, &tags)?;
-                        }
-                        encoders[usize::from(shard)].node(&mut framer, id, lat, lon, &tags)
-                    })?;
+                for way in ways_of(block) {
+                    let set = sets.next().ok_or("a way pass saw fewer ways")?;
+                    let touched = set_masks[usize::from(set)];
+                    let way_id = way.id();
+                    let position = seek(completed_words, &mut completed_at, way_id, |w| {
+                        IdMasks::id(*w)
+                    });
+                    let completes = completed_words
+                        .get(position)
+                        .filter(|word| IdMasks::id(**word) == way_id)
+                        .map_or(0, |word| set_masks[(word & 0xFFFF) as usize]);
+                    let mask = touched | completes;
+                    if mask == 0 {
+                        continue;
+                    }
+                    out.extra += u64::from(mask.count_ones() - 1);
+                    out.for_relations += u64::from((completes & !touched).count_ones());
+                    for shard in each(mask) {
+                        out.written[shard] += 1;
+                    }
+                    if options.dry_run {
+                        continue;
+                    }
+                    way.tags(block, &mut pairs)?;
+                    split_encode::normalize_tags(&pairs, Repeat::FirstWins, &mut tags);
+                    let refs = way.encoded_refs(block, &mut node_ids, &mut refs)?;
+                    for shard in each(mask) {
+                        encoders[shard].way(&mut framer, way_id, &tags, refs)?;
+                    }
                 }
             }
-            let frames = encoders
+            out.frames = encoders
                 .iter_mut()
                 .map(|encoder| encoder.finish(&mut framer))
-                .collect::<Result<ShardFrames, _>>()?;
-            Ok((frames, own, foreign))
+                .collect::<Result<_, _>>()?;
+            Ok(out)
         },
-        |(frames, own, foreign)| {
-            shard_files.write(frames)?;
-            consume.window(consumed.next().unwrap_or_default());
-            for shard in 0..shards {
-                report.shards[shard].nodes_own += own[shard];
-                report.shards[shard].nodes_foreign += foreign[shard];
-                report.node_copies_extra += foreign[shard];
+        |out| {
+            if let Some(files) = shard_files.as_mut() {
+                files.write(out.frames)?;
             }
+            consume.window(consumed.next().unwrap_or_default());
+            for (shard, written) in out.written.iter().enumerate() {
+                report.shards[shard].ways += written;
+            }
+            report.way_copies_extra += out.extra;
+            report.way_copies_for_relations += out.for_relations;
             Ok(())
         },
     )?;
     consume.flush();
-    lap(&mut report, "nodes: write");
+    lap(&mut report, "ways: write");
+    let Some(mut shard_files) = shard_files else {
+        report.node_copies_extra = needs.pairs();
+        return Ok(report);
+    };
 
-    // The ways go after the nodes: the kernel appends them in the
-    // background while the relations are encoded, into files of their own.
-    let joining = std::thread::spawn(move || -> Result<Section, String> {
-        let mut shard_files = shard_files;
-        shard_files.append_all(&ways_paths)?;
-        Ok(shard_files)
-    });
-
-    // Pass 6: relations again, written to the shards of their members.
+    // Pass 5: relations again, written to the shards of their members after
+    // the ways.
     progress("relations: write");
-    let mut relations_section = Section::create(
-        (0..shards)
-            .map(|shard| dir.join(format!(".shard-{shard:02}.relations")))
-            .collect(),
-    )?;
     let needs_ref = &needs;
     let member_way_masks_ref = &member_way_masks;
     let relation_area_ref = &relation_area;
@@ -2479,6 +3188,7 @@ fn split(
         &relation_blobs,
         RELATION_WINDOW,
         &input,
+        u64::MAX,
         |_, window| {
             let mut cursor = node_map.cursor();
             let mut out: Vec<(u64, Vec<i64>)> = Vec::new();
@@ -2570,6 +3280,7 @@ fn split(
         &relation_blobs,
         RELATION_WINDOW,
         &input,
+        u64::MAX,
         |number, window| {
             let mut next = window_firsts_ref[number];
             let bytes = inflate_window(map, window)?;
@@ -2636,7 +3347,7 @@ fn split(
             Ok(out)
         },
         |out| {
-            relations_section.write(out.frames)?;
+            shard_files.write(out.frames)?;
             consume.window(consumed.next().unwrap_or_default());
             if let Some(file) = global.as_mut() {
                 for frame in out.global {
@@ -2653,26 +3364,13 @@ fn split(
     if let Some(mut file) = global.take() {
         file.flush().map_err(|error| error.to_string())?;
     }
-    let relations_paths: Vec<PathBuf> = relations_section
-        .finish()?
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
     report.input_bytes_released = consume.finish();
-    lap(&mut report, "relations: write");
-
-    // The relations after the ways.
-    progress("join");
-    let mut shard_files = joining
-        .join()
-        .map_err(|_| "appending the ways failed".to_string())??;
-    shard_files.append_all(&relations_paths)?;
     for (shard, (path, bytes)) in shard_files.finish()?.into_iter().enumerate() {
         report.shards[shard].bytes = bytes;
         report.output_bytes += bytes;
         report.paths.push(path);
     }
-    lap(&mut report, "join");
+    lap(&mut report, "relations: write");
     Ok(report)
 }
 
@@ -2835,7 +3533,7 @@ impl<'m> Sweep<'m> {
         {
             if at > self.released + 2 * SWEEP_STEP {
                 let end = at - SWEEP_STEP;
-                // SAFETY: as in `Input::release`.
+                // SAFETY: as in `Release::flush`.
                 let _ = unsafe {
                     self.map.unchecked_advise_range(
                         memmap2::UncheckedAdvice::DontNeed,
@@ -3250,29 +3948,145 @@ mod tests {
                 bytes,
                 "split_pbf leaves the input"
             );
-            let consumed =
-                split_pbf_consuming(&input, &dir.path().join("consumed"), &options, |_| {})
-                    .unwrap();
             let mut names: Vec<String> = (0..6).map(|s| format!("shard-{s:02}.osm.pbf")).collect();
             names.push("relations.osm.pbf".into());
-            for name in &names {
-                let want = std::fs::read(dir.path().join("plain").join(name)).unwrap();
-                let got = std::fs::read(dir.path().join("consumed").join(name)).unwrap();
-                assert!(want.len() > 100, "{name} holds data");
-                assert!(want == got, "sorted {sorted}: {name} differs");
+            for indexed in [false, true] {
+                std::fs::write(&input, &bytes).unwrap();
+                let out = dir.path().join(format!("consumed-{indexed}"));
+                let consumed = if indexed {
+                    let prepared = PreparedIndex::build_file(&input, None).unwrap();
+                    split_pbf_consuming_with_index(&input, &out, &options, &prepared, |_| {})
+                } else {
+                    split_pbf_consuming(&input, &out, &options, |_| {})
+                }
+                .unwrap();
+                let case = format!("sorted {sorted}, indexed {indexed}");
+                for name in &names {
+                    let want = std::fs::read(dir.path().join("plain").join(name)).unwrap();
+                    let got = std::fs::read(out.join(name)).unwrap();
+                    assert!(want.len() > 100, "{name} holds data");
+                    assert!(want == got, "{case}: {name} differs");
+                }
+                let after = std::fs::read(&input).unwrap();
+                assert_eq!(after.len(), bytes.len(), "the input keeps its length");
+                assert_eq!(after[..first], bytes[..first], "the header stays");
+                // A file system that cannot punch holes leaves the input whole.
+                if cfg!(target_os = "linux") && consumed.input_bytes_released > 0 {
+                    assert_eq!(consumed.input_bytes_released, (bytes.len() - first) as u64);
+                    assert!(after[first..].iter().all(|byte| *byte == 0), "{case}");
+                } else {
+                    assert_eq!(after, bytes);
+                }
             }
-            let after = std::fs::read(&input).unwrap();
-            assert_eq!(after.len(), bytes.len(), "the input keeps its length");
-            assert_eq!(after[..first], bytes[..first], "the header stays");
-            // A file system that cannot punch holes leaves the input whole.
-            if cfg!(target_os = "linux") && consumed.input_bytes_released > 0 {
-                assert_eq!(consumed.input_bytes_released, (bytes.len() - first) as u64);
-                assert!(
-                    after[first..].iter().all(|byte| *byte == 0),
-                    "sorted {sorted}"
+        }
+    }
+
+    /// A consuming split that failed part way leaves holes between ends that
+    /// may still match the index's fingerprint: splitting the rest again
+    /// with that index must fail, not leave the holes' objects out.
+    #[test]
+    fn an_index_does_not_hide_the_holes_of_a_failed_consuming_split() {
+        for sorted in [true, false] {
+            let mut bytes = many_blocks(sorted);
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.osm.pbf");
+            std::fs::write(&input, &bytes).unwrap();
+            let prepared = PreparedIndex::build_file(&input, None).unwrap();
+            let path = PreparedIndex::default_path(&input);
+            prepared.write(&path).unwrap();
+            let middle = bytes.len() / 2;
+            let blobs = prepared.index().data_blobs();
+            let hole = blobs[blobs.partition_point(|blob| blob.payload_offset < middle as u64)];
+            let start = hole.payload_offset as usize;
+            bytes[start..start + hole.payload_len as usize].fill(0);
+            std::fs::write(&input, &bytes).unwrap();
+            let prepared = PreparedIndex::read(&path, &input).unwrap();
+            let options = SplitOptions {
+                layout: SplitLayout::Given(ShardLayout::Grid {
+                    xs: vec![192_000_000],
+                    ys: vec![],
+                }),
+                compression: SplitCompression::Zlib(1),
+                relations_file: true,
+                dry_run: false,
+            };
+            let out = dir.path().join("out");
+            let split = split_pbf_consuming_with_index(&input, &out, &options, &prepared, |_| {});
+            assert!(split.is_err(), "sorted {sorted}");
+        }
+    }
+
+    /// The pages of the input a pass has read are not left mapped, what a
+    /// neighbouring window's faults mapped of a finished one included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_pass_leaves_none_of_the_input_mapped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("in.osm.pbf");
+        std::fs::write(&path, many_blocks(true)).unwrap();
+        let index = PbfBlobIndex::scan(&path).unwrap();
+        let file = File::open(&path).unwrap();
+        // SAFETY: read only, and the file is left alone while mapped.
+        let map = unsafe { Mmap::map(&file) }.unwrap();
+        let ahead = ReadAhead::new(&file);
+        let input = Input {
+            map: &map,
+            file: &file,
+            ahead: &ahead,
+        };
+        let mapped_kib = || -> u64 {
+            let range = format!("{:x}-", map.as_ptr() as usize);
+            std::fs::read_to_string("/proc/self/smaps")
+                .unwrap()
+                .lines()
+                .skip_while(|line| !line.starts_with(&range))
+                .find_map(|line| line.strip_prefix("Rss:"))
+                .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap()
+        };
+        let mut sum = 0u64;
+        let mut most = 0u64;
+        for_windows(
+            index.data_blobs(),
+            2,
+            &input,
+            u64::MAX,
+            |_, window| {
+                let (start, len) = Input::span(window).unwrap();
+                Ok(map[start..start + len].iter().map(|b| u64::from(*b)).sum())
+            },
+            |part: u64| {
+                sum += part;
+                most = most.max(mapped_kib());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(sum > 0 && most > 0, "the pass read the mapping");
+        assert_eq!(mapped_kib(), 0);
+    }
+
+    #[test]
+    fn an_id_is_found_where_a_search_of_all_the_ids_finds_it() {
+        let lists: [Vec<i64>; 6] = [
+            vec![],
+            vec![7],
+            vec![-9, -8, 0, 1, 2, 3],
+            (0..500).collect(),
+            (0..500).map(|i| i * i * i).collect(),
+            (0..40).chain(1_000_000..1_000_040).collect(),
+        ];
+        for list in lists {
+            let words = list.iter().map(|id| IdMasks::word(*id, 0).unwrap());
+            let ids = IdMasks::new(words.collect(), vec![1]);
+            let near = list.iter().flat_map(|id| [id - 1, *id, id + 1]);
+            for id in near.chain([-ID_BIAS, i64::from(i32::MIN), 0, ID_BIAS - 1]) {
+                assert_eq!(
+                    ids.position(id),
+                    list.partition_point(|item| *item < id),
+                    "{id} in {list:?}"
                 );
-            } else {
-                assert_eq!(after, bytes);
+                assert_eq!(ids.get(id) == 1, list.contains(&id));
             }
         }
     }
@@ -3320,8 +4134,18 @@ mod tests {
         let mut ids: Vec<i64> = vec![0, 1, 3, 4_095, 4_096, 4_097, 8_191, 8_192, 1 << 21];
         ids.extend((0..5_000).map(|i| (i * 7_919) % ((4 << 20) + 50_000)));
         ids.extend((0..2_000).map(|i| (3 << 20) + i * 97));
-        for id in ids {
-            assert_eq!(cursor.get(id), plain(id), "id {id}");
+        for id in &ids {
+            assert_eq!(cursor.get(*id), plain(*id), "id {id}");
+        }
+        // Many at once, in any number, as one at a time.
+        let mut many = Vec::new();
+        for count in [0, 1, 2, 23, 24, 25, 47, 48, 49, ids.len()] {
+            map.get_many(&ids[..count], &mut many);
+            assert!(
+                many.iter()
+                    .copied()
+                    .eq(ids[..count].iter().map(|id| plain(*id)))
+            );
         }
     }
 
@@ -3426,8 +4250,75 @@ mod tests {
                 let index = starts.partition_point(|start| *start <= id);
                 (index > 0).then(|| shards[index - 1])
             };
-            for id in (-100..20_000).chain([1 << 40, i64::MAX, i64::MIN]) {
+            let ids: Vec<i64> = (-100..20_000)
+                .chain([1 << 40, i64::MAX, i64::MIN])
+                .collect();
+            let mut many = Vec::new();
+            map.get_many(&ids, &mut many);
+            for (id, looked_up) in ids.into_iter().zip(many) {
                 assert_eq!(map.get(id), plain(id), "{starts:?} id {id}");
+                assert_eq!(looked_up, plain(id), "{starts:?} id {id}, of many");
+            }
+        }
+    }
+
+    /// An index with node cells gives the shards that reading the nodes does,
+    /// whether the cuts run between the cells or, the cells being of no use
+    /// then, through them.
+    #[test]
+    fn node_cells_give_the_same_shards() {
+        let grid = |xs: Vec<i32>, ys: Vec<i32>| SplitLayout::Given(ShardLayout::Grid { xs, ys });
+        let layouts = [
+            (
+                true,
+                SplitLayout::Balanced {
+                    shards: 8,
+                    stride: 1,
+                },
+            ),
+            (
+                true,
+                grid(vec![191_000_000, 193_000_000], vec![502_000_000]),
+            ),
+            (false, grid(vec![191_000_001], vec![502_345_678])),
+        ];
+        for sorted in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let input = dir.path().join("in.osm.pbf");
+            std::fs::write(&input, many_blocks(sorted)).unwrap();
+            let path = PreparedIndex::default_path(&input);
+            let bytes = std::fs::read(&input).unwrap();
+            PreparedIndex::build_to(&bytes[..], None, Some(1), &path).unwrap();
+            let prepared = PreparedIndex::read(&path, &input).unwrap();
+            assert!(prepared.node_cells().is_some());
+            for (number, (between, layout)) in layouts.iter().enumerate() {
+                if let SplitLayout::Given(layout) = layout {
+                    assert_eq!(layout.cuts_between_cells(), *between);
+                }
+                let options = SplitOptions {
+                    layout: layout.clone(),
+                    compression: SplitCompression::Zlib(1),
+                    relations_file: true,
+                    dry_run: false,
+                };
+                let plain = dir.path().join(format!("{number}-plain"));
+                let with = dir.path().join(format!("{number}-cells"));
+                let want = split_pbf(&input, &plain, &options, |_| {}).unwrap();
+                let got = split_pbf_with_index(&input, &with, &options, &prepared, |_| {}).unwrap();
+                assert_eq!((want.nodes, want.node_runs), (got.nodes, got.node_runs));
+                let mut names: Vec<_> = std::fs::read_dir(&plain)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                assert_eq!(names.len(), layout.shards() + 1, "nothing else is left");
+                for name in names {
+                    assert!(
+                        std::fs::read(plain.join(&name)).unwrap()
+                            == std::fs::read(with.join(&name)).unwrap(),
+                        "sorted {sorted}, layout {number}: {name:?} differs"
+                    );
+                }
             }
         }
     }
