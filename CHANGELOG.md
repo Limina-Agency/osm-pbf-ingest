@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Reading blobs and tags
+
+- Passes 1 and 2 unpack blobs with libdeflate, as the blob index and the
+  splitter do, into a buffer each worker keeps. A blob whose `raw_size` is
+  wrong or missing still goes through flate2, so what is accepted and what
+  is an error stay the same.
+- `Tags` stores its pairs back to back in one string, with where each key and
+  value ends beside it, instead of a string for every key and value: two
+  allocations an object, whatever its tags. New `Tags::into_parts` hands
+  those over to a caller that keeps tags the same way.
+
+Reading Małopolskie on 4 threads: pass 1 takes 415 ms before and 377 after,
+decoding in pass 2 2.70 and 2.47 s of thread time (means of three runs).
+
 ### Node lookups
 
 - A node store in mapped files that fits in memory stays there. The store
