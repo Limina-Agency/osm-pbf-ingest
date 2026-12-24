@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.9.0 (2026-12-23)
+## 0.9.0 (2026-12-25)
 
 ### Breaking
 
@@ -10,45 +10,90 @@
 
 ### Splitting a file into shards
 
+Europe into 64 shards, with an index made during the download, takes 5.5 to
+6 minutes on a 4-core GitHub runner with an EPYC 9V45, where it took 9. It
+reads 44 GiB from the disk and writes 37, where it read 93 and wrote 50, and
+its memory peaks at about 3.4 GiB. The shards hold the same bytes as before,
+apart from the nested relations below.
+
+- New `index_file::PreparedIndex` keeps a PBF's blob index, what each blob
+  holds with its ID ranges, a balanced split's node histogram and the
+  0.05-degree cell of every node in a file beside the PBF.
+  `changes::split_pbf_with_index` splits with it instead of reading the input
+  for them first; with the cells it does not read the nodes to find their
+  shards either. The index names its PBF by length and a hash of its first
+  and last MiB, and is refused once the PBF changes. The new `index_pbf`
+  example writes it, with `--stdin` while a download arrives, and
+  `split_shards` takes `--index`. `index_pbf --no-node-cells` leaves the
+  cells out, which are most of its size (Germany: 96 MB) (#23). If
+  `index_pbf` is interrupted, the PBF is the old or the new one, never a
+  partial file, and the index may be missing: the README says how to rebuild
+  it (#26).
 - New `changes::split_pbf_consuming` splits as `split_pbf` does and gives
   the input's disk back as it goes: each blob becomes a hole in the input
   (`FALLOC_FL_PUNCH_HOLE`, Linux) once the last pass that reads it is done,
   so the shards fill the room the input frees instead of sitting beside a
   whole copy of it. The input is left as zeros past its header, also when
-  the split fails. The shards are byte-identical to `split_pbf`'s. Germany
-  into 64 shards: disk peak 10.7 to 5.6 GiB, same time.
+  the split fails. Europe's disk peak falls from 70 to 37 GiB.
   `SplitReport::input_bytes_released` gives the bytes freed, and the
   `split_shards` example takes `--consume-input` (#22).
-- New `index_file::PreparedIndex` keeps a PBF's blob index, what each blob
-  holds with its ID ranges, and a balanced split's node histogram in a file
-  beside the PBF, and `changes::split_pbf_with_index` splits with it instead
-  of reading the input once more for them. That read took 88 s of Europe's
-  split on a runner whose page cache cannot hold the file. The index names
-  its PBF by length and a hash of its first and last MiB, and is refused
-  once the PBF changes. The new `index_pbf` example writes it, with
-  `--stdin` while a download arrives, and `split_shards` takes `--index`;
-  `--index` and `--consume-input` are separate modes (#23). If `index_pbf`
-  is interrupted, the PBF is the old or the new one, never a partial file,
-  and the index may be missing: the README says how to rebuild it (#26).
-- The split is faster: Germany into 64 shards on 4 threads takes 53 to 57 s
-  instead of 62 s. Its node passes check the last shard's area before
-  walking the layout, dense nodes are read straight from the wire, and
-  encoder and block buffers are reused from window to window. Shards are
-  byte-identical to before, apart from the nested relations below (#23).
+  `changes::split_pbf_consuming_with_index` does the same with an index.
+- Nodes, ways and relations are written straight into the shard files. The
+  ways and relations went to temporary files first and were copied behind
+  the nodes at the end, which wrote 15 GB of a Europe split twice.
+- On Linux, a split whose files do not fit in memory keeps the ways in the
+  page cache between its two passes over them, as far as they fit, and drops
+  the nodes and the shards from it.
+- The splitter leaves none of the input mapped behind the blobs it has read.
+  Page faults of a neighbouring window mapped pages of a finished one again,
+  and they stayed mapped for the rest of the split.
 - The node map takes two bytes an entry instead of four, and the relation
-  member lists half their room. Those structures grow with the input and set
-  the peak on a continent; on Germany the reused buffers outweigh them, and
-  its peak rises from about 950 to 1,050 MiB (#23).
+  member lists half their room. Encoder and block buffers are reused from
+  window to window (#23).
+- The nodes of many ways are looked up together, and a relation's members
+  among a few IDs rather than all of them.
 - Relations nested in other relations reach every shard their members do,
   however deep the nesting and whatever order the file has them in. Shards
   were passed up through three rounds of parents, which could leave a deeper
   parent out of a shard (#27).
+- New build profile `dist` (`cargo build --profile dist`), for the examples
+  on large files: 8% less CPU for the splitter.
 
-### Reading faster
+### Reading blobs and tags
 
+- Passes 1 and 2 unpack blobs with libdeflate, as the blob index and the
+  splitter do, into a buffer each worker keeps. A blob whose `raw_size` is
+  wrong or missing still goes through flate2, so what is accepted and what
+  is an error stay the same.
+- `Tags` stores its pairs back to back in one string, with where each key and
+  value ends beside it, instead of a string for every key and value: two
+  allocations an object, whatever its tags. New `Tags::into_parts` hands
+  those over to a caller that keeps tags the same way.
+- Together these take pass 1 over Małopolskie from 415 to 377 ms on 4
+  threads, and the decoding in pass 2 from 2.70 to 2.47 s of thread time.
 - Dense node groups are decoded as they are walked instead of into three
   vectors first: framing and walking Germany's 450 million nodes takes 7.2
   CPU-seconds instead of 9.0 (#23).
+
+### Node lookups
+
+- A node store in mapped files that fits in memory stays there. The store
+  told the kernel its pages are read at random, to turn readahead off, and
+  since Linux 6.3 that also makes the kernel reclaim them as if nothing had
+  read them: whatever else streamed through the page cache pushed the store
+  out, and lookups read it back a page at a time. The advice is now only
+  given to a store of more than half the available memory (`MemAvailable`,
+  or the room under a cgroup limit), where readahead does cost more.
+  Compiling Poland with 4.2 GB of memory: 476,000 major page faults to
+  10,000, and 159 s to 137 s (with the faster lookups below).
+- `PackedNodeStore::get_many_decimicro` takes about 11% less time
+  (Małopolskie's 31 million way nodes from RAM: 51 to 45 ns each). A way's
+  next node is stored just before the last one as often as just after it, so
+  both sides are looked at before searching; the search has no branches to
+  mispredict; and the block index and each location are prefetched, instead
+  of up to 1 KiB of every block.
+
+## 0.8.1 (2026-12-24)
 
 ### Locating more nodes than fit in memory
 
@@ -63,7 +108,7 @@
   time. Wayfarer's continental partition, which located Europe's road nodes
   in 8 such reads, reads the nodes once: on Poland in 4 slices, locating its
   road nodes took 36.8 s with `locate_nodes` and 10.9 s with this, about the
-  time of one `locate_nodes` read (#24).
+  time of one `locate_nodes` read.
 
 ## 0.8.0 (2026-12-10)
 
