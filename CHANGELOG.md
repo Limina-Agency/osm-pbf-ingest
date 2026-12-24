@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 (2026-12-24)
 
 ### Locating more nodes than fit in memory
 
