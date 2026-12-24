@@ -24,6 +24,8 @@ exclude = [
 # Keep the version in step with tools/gen-proto's buffa-build: the generated
 # code targets this runtime.
 buffa = "0.9.2"
+# The strings of a routing graph's edges; short ones are stored inline.
+compact_str = "0.10"
 crossbeam-channel = "0.5"
 flate2 = { version = "1.1", features = ["zlib-rs"] }
 # Inflates blobs whose size is declared, about 1.2 times faster than
