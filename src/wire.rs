@@ -95,6 +95,20 @@ pub(crate) fn packed_ends_cleanly(packed: &[u8]) -> bool {
     packed.last().is_none_or(|&byte| byte < 0x80)
 }
 
+/// Whether every varint of a packed run is as short as its value allows, as
+/// every writer makes them: no varint of several bytes ends in a zero.
+#[inline]
+pub(crate) fn shortest_varints(packed: &[u8]) -> bool {
+    // Without an early exit, so that it is vectorized.
+    let padded = packed
+        .iter()
+        .zip(packed.iter().skip(1))
+        .fold(0u8, |any, (&byte, &next)| {
+            any | (byte >> 7) & u8::from(next == 0)
+        });
+    padded == 0
+}
+
 /// The values of a packed run of varints.
 pub(crate) struct Packed<'a> {
     bytes: &'a [u8],
@@ -154,6 +168,19 @@ mod tests {
         assert_eq!(varint(&[0xff; 11], &mut 0), None);
         for (encoded, decoded) in [(0, 0), (1, -1), (2, 1), (3, -2), (u64::MAX, i64::MIN)] {
             assert_eq!(zigzag(encoded), decoded);
+        }
+    }
+
+    #[test]
+    fn a_varint_longer_than_it_needs_is_found_anywhere_in_a_run() {
+        // Zeros of one byte are as short as they can be.
+        let mut run = [0u8, 0x81, 0x01, 0, 0, 0xff, 0xff, 0x7f, 0].repeat(20);
+        assert!(shortest_varints(&run) && shortest_varints(&[]) && shortest_varints(&[0]));
+        for at in [0, 3, 90, run.len()] {
+            run.splice(at..at, [0x85, 0x00]);
+            assert!(!shortest_varints(&run), "at {at}");
+            run.drain(at..at + 2);
+            assert!(shortest_varints(&run));
         }
     }
 

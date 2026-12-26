@@ -3,7 +3,7 @@
 //!
 //! Usage:
 //!   cargo run --release --example index_pbf -- <in.osm.pbf> [--index <out.idx>]
-//!       [--stride <n> | --no-histogram] [--threads <n>]
+//!       [--stride <n> | --no-histogram] [--no-node-cells] [--threads <n>]
 //!   curl -sSf <url> | index_pbf --stdin <out.osm.pbf> [--index <out.idx>] ...
 //!
 //! With `--stdin`, the PBF is read from standard input and written to the
@@ -11,6 +11,10 @@
 //! read back for it. The index goes to `<pbf>.idx` unless `--index` says
 //! otherwise; `split_shards --index` takes it. The stride is the one the
 //! balanced split will use (`split_shards --stride`, 8 by default).
+//!
+//! The index also holds the map cell of every node, which spares that split
+//! a read of all the node blobs. That is most of its size (Germany: 96 MB
+//! beside a 6 GB PBF); `--no-node-cells` leaves them out.
 
 //! With one writer per pair, the PBF is authoritative. An interrupted
 //! publication can leave its index absent. Run `index_pbf <pbf> --index <idx>`
@@ -122,23 +126,50 @@ fn publish_index(staged: NamedTempFile, index: &Path) -> Result<(), String> {
     sync_parent(index)
 }
 
+/// What the index holds beside the blobs.
+#[derive(Clone, Copy)]
+struct Contents {
+    stride: Option<usize>,
+    node_cells: bool,
+}
+
+impl Contents {
+    /// Indexes the PBF `reader` reads into the file at `index`.
+    fn build(
+        self,
+        reader: impl Read,
+        tee: Option<&mut dyn Write>,
+        index: &Path,
+    ) -> Result<PreparedIndex, String> {
+        if self.node_cells {
+            return PreparedIndex::build_to(reader, tee, self.stride, index);
+        }
+        let prepared = PreparedIndex::build(reader, tee, self.stride)?;
+        prepared.write(index)?;
+        Ok(prepared)
+    }
+}
+
 fn index_stream(
     reader: impl Read,
     pbf: &Path,
     index: &Path,
-    stride: Option<usize>,
+    contents: Contents,
     publish: impl FnOnce(NamedTempFile, &Path) -> Result<(), String>,
 ) -> Result<PreparedIndex, String> {
     distinct_outputs(pbf, index)?;
     let staged_pbf = stage(pbf)?;
     let staged_index = stage(index)?;
     let mut out = BufWriter::with_capacity(8 << 20, staged_pbf.as_file());
-    let prepared = PreparedIndex::build(reader, Some(&mut out as &mut dyn Write), stride)?;
+    let prepared = contents.build(
+        reader,
+        Some(&mut out as &mut dyn Write),
+        staged_index.path(),
+    )?;
     out.into_inner()
         .map_err(|e| e.to_string())?
         .sync_all()
         .map_err(|e| e.to_string())?;
-    prepared.write(staged_index.path())?;
     staged_index
         .as_file()
         .sync_all()
@@ -162,11 +193,11 @@ fn replace_source(staged_pbf: NamedTempFile, pbf: &Path, index: &Path) -> Result
     sync_parent(pbf)
 }
 
-fn rebuild(pbf: &Path, index: &Path, stride: Option<usize>) -> Result<PreparedIndex, String> {
+fn rebuild(pbf: &Path, index: &Path, contents: Contents) -> Result<PreparedIndex, String> {
     distinct_outputs(pbf, index)?;
-    let prepared = PreparedIndex::build_file(pbf, stride)?;
     let staged = stage(index)?;
-    prepared.write(staged.path())?;
+    let file = std::fs::File::open(pbf).map_err(|e| format!("{}: {e}", pbf.display()))?;
+    let prepared = contents.build(file, None, staged.path())?;
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
     publish_index(staged, index)?;
     Ok(prepared)
@@ -178,6 +209,7 @@ fn main() -> Result<(), String> {
     let mut stdin = false;
     let mut index = None;
     let mut stride = Some(8usize);
+    let mut node_cells = true;
     let mut threads = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -195,6 +227,7 @@ fn main() -> Result<(), String> {
                 )
             }
             "--no-histogram" => stride = None,
+            "--no-node-cells" => node_cells = false,
             "--threads" => {
                 threads = Some(
                     args.next()
@@ -216,10 +249,17 @@ fn main() -> Result<(), String> {
     }
     let start = Instant::now();
     let index = index.unwrap_or_else(|| PreparedIndex::default_path(&pbf));
+    let contents = Contents { stride, node_cells };
     let prepared = if stdin {
-        index_stream(std::io::stdin().lock(), &pbf, &index, stride, publish_index)?
+        index_stream(
+            std::io::stdin().lock(),
+            &pbf,
+            &index,
+            contents,
+            publish_index,
+        )?
     } else {
-        rebuild(&pbf, &index, stride)?
+        rebuild(&pbf, &index, contents)?
     };
     let bytes = std::fs::metadata(&index).map(|m| m.len()).unwrap_or(0);
     eprintln!(
@@ -242,18 +282,23 @@ mod test_pbf;
 mod tests {
     use super::*;
 
+    const CONTENTS: Contents = Contents {
+        stride: None,
+        node_cells: true,
+    };
+
     #[test]
     fn rebuild_after_interruption_between_publications() {
         let dir = tempfile::tempdir().unwrap();
         let pbf = dir.path().join("input.pbf");
         let index = PreparedIndex::default_path(&pbf);
         let old = test_pbf::pbf_file(true, &[]);
-        index_stream(old.as_slice(), &pbf, &index, None, publish_index).unwrap();
+        index_stream(old.as_slice(), &pbf, &index, CONTENTS, publish_index).unwrap();
         PreparedIndex::read(&index, &pbf).unwrap();
 
         let new = test_pbf::sorted_fixture();
         // Simulate a failed final rename in the same path the CLI uses.
-        let result = index_stream(new.as_slice(), &pbf, &index, None, |_, _| {
+        let result = index_stream(new.as_slice(), &pbf, &index, CONTENTS, |_, _| {
             Err("interrupted before index publication".into())
         });
         assert_eq!(
@@ -262,7 +307,7 @@ mod tests {
         );
         assert!(!index.try_exists().unwrap());
         assert_eq!(std::fs::read(&pbf).unwrap(), new);
-        rebuild(&pbf, &index, None).unwrap();
+        rebuild(&pbf, &index, CONTENTS).unwrap();
         let recovered = PreparedIndex::read(&index, &pbf).unwrap();
         assert!(!recovered.index().data_blobs().is_empty());
     }
@@ -273,9 +318,9 @@ mod tests {
         let pbf = dir.path().join("input.pbf");
         let index = PreparedIndex::default_path(&pbf);
         let original = test_pbf::sorted_fixture();
-        index_stream(original.as_slice(), &pbf, &index, None, publish_index).unwrap();
+        index_stream(original.as_slice(), &pbf, &index, CONTENTS, publish_index).unwrap();
         let original_index = std::fs::read(&index).unwrap();
-        assert!(index_stream(&[0, 0][..], &pbf, &index, None, publish_index).is_err());
+        assert!(index_stream(&[0, 0][..], &pbf, &index, CONTENTS, publish_index).is_err());
         assert_eq!(std::fs::read(&pbf).unwrap(), original);
         assert_eq!(std::fs::read(&index).unwrap(), original_index);
         PreparedIndex::read(&index, &pbf).unwrap();
@@ -295,12 +340,12 @@ mod tests {
         }
 
         let new = test_pbf::sorted_fixture();
-        let streamed = index_stream(new.as_slice(), &pbf, &index, None, publish_index);
+        let streamed = index_stream(new.as_slice(), &pbf, &index, CONTENTS, publish_index);
         assert_eq!(
             streamed.err().as_deref(),
             Some("PBF and index need distinct paths")
         );
-        let rebuilt = rebuild(&pbf, &index, None);
+        let rebuilt = rebuild(&pbf, &index, CONTENTS);
         assert_eq!(
             rebuilt.err().as_deref(),
             Some("PBF and index need distinct paths")

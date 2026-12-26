@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+### Reading blobs and tags
+
+- Passes 1 and 2 unpack blobs with libdeflate, as the blob index and the
+  splitter do, into a buffer each worker keeps. A blob whose `raw_size` is
+  wrong or missing still goes through flate2, so what is accepted and what
+  is an error stay the same.
+- `Tags` stores its pairs back to back in one string, with where each key and
+  value ends beside it, instead of a string for every key and value: two
+  allocations an object, whatever its tags. New `Tags::into_parts` hands
+  those over to a caller that keeps tags the same way.
+
+Reading Małopolskie on 4 threads: pass 1 takes 415 ms before and 377 after,
+decoding in pass 2 2.70 and 2.47 s of thread time (means of three runs).
+
+### Node lookups
+
+- A node store in mapped files that fits in memory stays there. The store
+  told the kernel its pages are read at random, to turn readahead off, and
+  since Linux 6.3 that also makes the kernel reclaim them as if nothing had
+  read them: whatever else streamed through the page cache pushed the store
+  out, and lookups read it back a page at a time. The advice is now only
+  given to a store of more than half the available memory (`MemAvailable`,
+  or the room under a cgroup limit), where readahead does cost more.
+  Compiling Poland with 4.2 GB of memory: 476,000 major page faults to
+  10,000, and 159 s to 137 s (with the faster lookups below).
+- `PackedNodeStore::get_many_decimicro` takes about 11% less time
+  (Małopolskie's 31 million way nodes from RAM: 51 to 45 ns each). A way's
+  next node is stored just before the last one as often as just after it, so
+  both sides are looked at before searching; the search has no branches to
+  mispredict; and the block index and each location are prefetched, instead
+  of up to 1 KiB of every block.
+
 ### Splitting a file into shards
 
 - New `changes::split_pbf_consuming` splits as `split_pbf` does and gives
@@ -16,8 +48,42 @@
 
 - New `index_file::PreparedIndex` and `changes::split_pbf_with_index` reuse the
   blob index and matching node histogram from `index_pbf`; `split_shards`
-  accepts `--index`. The two options, `--index` and `--consume-input`, are
-  separate modes.
+  accepts `--index`.
+
+- New `changes::split_pbf_consuming_with_index` does both: it skips the index
+  pass and gives the input's disk back. `split_shards` takes `--index` and
+  `--consume-input` together, which it refused before.
+
+- The splitter leaves none of the input mapped behind the blobs it has read.
+  Page faults of a neighbouring window mapped pages of a finished one again,
+  and they stayed mapped for the rest of the split. Europe into 64 shards
+  with an index: peak resident memory 4.0 to 3.2 GiB, same time.
+
+- The split writes the nodes, the ways and the relations straight into the
+  shard files. The ways and relations went to temporary files first and were
+  copied behind the nodes at the end, which wrote 15 GB of a Europe split
+  twice.
+
+- `index_file::PreparedIndex::build_to`, which `index_pbf` now uses, also
+  keeps the 0.05-degree cell of every node in the index (Germany: 96 MB). A
+  split with that index does not read the nodes to find their shards.
+  `index_pbf --no-node-cells` leaves them out. An index with them has version
+  2; version 1 is still read.
+
+- On Linux, a split whose files do not fit in memory keeps the ways in the
+  page cache between its two passes over them, as far as they fit, and drops
+  the nodes and the shards from it.
+
+- The nodes of many ways are looked up together, and a relation's members
+  among a few ids rather than all of them (Europe: 219 and 253 CPU seconds in
+  those two passes on two machines, from 286 and 302).
+
+- With all of this, Europe into 64 shards takes 5.5 to 6 minutes on a
+  4-core GitHub runner with an EPYC 9V45, where it took 9, and reads 44 GiB
+  from the disk and writes 37, where it read 93 and wrote 50. The shards are byte-identical.
+
+- New build profile `dist` (`cargo build --profile dist`): 8% less CPU for the
+  splitter.
 
 ### Locating more nodes than fit in memory
 
