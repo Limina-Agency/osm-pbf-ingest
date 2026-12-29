@@ -57,22 +57,32 @@ pub enum NodeStoreStrategy {
     Disk,
 }
 
-/// Tells the kernel a mapped node store is read at random. Lookups jump
-/// around the whole file, and with the default readahead each page fault
-/// reads up to 128 KiB around a 6- or 16-byte record. While the store is in
-/// page cache this changes nothing; once it doesn't fit, readahead evicts
-/// the pages other lookups need. On Poland under a memory limit that left
-/// about 60% of the store cacheable, it cut disk reads from 141 GB to 16 GB
-/// and the read stage from 292 s to 211 s. A failed hint only costs speed.
-pub(crate) fn advise_random_access(map: &Mmap) {
+/// Tells the kernel how a node store's mapped files are read, by whether they
+/// can stay in page cache.
+///
+/// Lookups jump around the whole store, and with the default readahead each
+/// page fault reads up to 128 KiB around a 6- or 16-byte record. In a store
+/// that doesn't fit, readahead evicts the pages other lookups need. On Poland
+/// under a memory limit that left about 60% of the store cacheable, advising
+/// random access cut disk reads from 141 GB to 16 GB and the read stage from
+/// 292 s to 211 s.
+///
+/// But since Linux 6.3 (`vma_has_recency`) the kernel also takes that advice
+/// to mean that a page just used is no likelier to be used again, and
+/// reclaims the mapping's pages as if nothing read them. Any file streamed
+/// meanwhile, such as the extract itself or a caller's scratch, then pushes
+/// out a store that would have fit, over and over. So a store that fits keeps
+/// the default. A failed hint only costs speed.
+pub(crate) fn advise_lookups<'a>(maps: impl Iterator<Item = &'a Mmap> + Clone) {
+    let bytes = maps.clone().map(|map| map.len() as u64).sum();
     #[cfg(unix)]
-    {
-        let _ = map.advise(memmap2::Advice::Random);
+    if !crate::memory::stays_cached(bytes) {
+        for map in maps {
+            let _ = map.advise(memmap2::Advice::Random);
+        }
     }
     #[cfg(not(unix))]
-    {
-        let _ = map;
-    }
+    let _: u64 = bytes;
 }
 
 pub fn choose_node_store_strategy(pbf_bytes: u64, mobile_operational: bool) -> NodeStoreStrategy {
@@ -671,7 +681,6 @@ impl DiskSortedNodeStore {
                     Mmap::map(&output)
                         .map_err(|error| format!("Failed to mmap {:?}: {}", output_path, error))?
                 };
-                advise_random_access(&map);
                 // The unsorted spill is dead once its sorted twin exists, and it
                 // is exactly as large. Dropping it here halves the store's peak
                 // disk footprint, which is the difference between fitting and
@@ -688,6 +697,7 @@ impl DiskSortedNodeStore {
             })
             .collect::<Result<Vec<_>, _>>()?;
         maps.sort_unstable_by_key(|(shard, _, _)| *shard);
+        advise_lookups(maps.iter().filter_map(|(_, map, _)| map.as_ref()));
         let record_count: u64 = maps.iter().map(|(_, _, records)| *records as u64).sum();
         self.maps = maps.into_iter().map(|(_, map, _)| map).collect();
         write_node_store_manifest(&self.base_dir, record_count)?;
@@ -800,12 +810,13 @@ impl DiskSortedNodeStore {
                     Mmap::map(&file)
                         .map_err(|error| format!("Failed to mmap {:?}: {}", path, error))?
                 };
-                advise_random_access(&map);
                 Some(map)
             };
             sorted_paths.push(path);
             maps.push(map);
         }
+
+        advise_lookups(maps.iter().flatten());
 
         if record_count != manifest.record_count {
             return Err(format!(

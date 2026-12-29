@@ -891,6 +891,9 @@ pub(crate) fn blob_bytes<'b>(
         Some(BlobData::Raw(raw)) => Ok(raw),
         Some(BlobData::ZlibData(zlib_data)) => {
             use flate2::read::ZlibDecoder;
+            if let Some(len) = inflate_declared(zlib_data, blob.raw_size, buffer) {
+                return Ok(&buffer[..len]);
+            }
             buffer.clear();
             // `raw_size` comes from the file, so it only sizes the first
             // allocation up to the spec's cap; a larger block still inflates.
@@ -906,6 +909,39 @@ pub(crate) fn blob_bytes<'b>(
         }
         None => Err(PbfScanError::UnsupportedCompression { offset }),
     }
+}
+
+thread_local! {
+    static DEFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+        std::cell::RefCell::new(libdeflater::Decompressor::new());
+}
+
+/// Inflates a zlib stream whose inflated size the blob declares into
+/// `buffer`, in one call: libdeflate takes less time than zlib-rs, but has to
+/// know the size. Returns the size; the buffer only ever grows, and holds
+/// bytes of earlier blobs past it. `None`, with anything in `buffer`, when no
+/// usable size is declared or the stream doesn't inflate to exactly that size
+/// (a wrong `raw_size`, or a corrupt stream), for a streaming inflater to
+/// handle or report.
+pub(crate) fn inflate_declared(
+    data: &[u8],
+    raw_size: Option<i32>,
+    buffer: &mut Vec<u8>,
+) -> Option<usize> {
+    let size = usize::try_from(raw_size?)
+        .ok()
+        .filter(|size| (1..=MAX_BLOB_PAYLOAD_BYTES as usize).contains(size))?;
+    if buffer.len() < size {
+        buffer.resize(size, 0);
+    }
+    let wrote = DEFLATE
+        .with(|deflate| {
+            deflate
+                .borrow_mut()
+                .zlib_decompress(data, &mut buffer[..size])
+        })
+        .ok()?;
+    (wrote == size).then_some(size)
 }
 
 /// Reject a frame that claims more bytes than the stream holds, before we try
@@ -1267,6 +1303,32 @@ mod tests {
         let blob = super::Blob::decode_from_slice(&compressed.write_to_bytes().expect("encode"))
             .expect("decode blob");
         assert_eq!(decode_blob_bytes(&blob, 0).expect("inflate"), payload);
+
+        // A size that is wrong or left out only costs the faster inflater, and
+        // what the buffer held from the blob before never shows.
+        let len = payload.len() as i32;
+        let mut buffer = vec![7; payload.len() + 100];
+        for raw_size in [
+            None,
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(len - 1),
+            Some(len + 1),
+            Some(len),
+        ] {
+            let blob = super::Blob {
+                raw_size,
+                ..blob.clone()
+            };
+            let bytes = blob_bytes(&blob, 0, &mut buffer).expect("inflate");
+            assert_eq!(bytes, payload, "raw_size {raw_size:?}");
+        }
+        let corrupt = super::Blob {
+            data: Some(BlobData::ZlibData(b"not zlib".to_vec())),
+            ..blob.clone()
+        };
+        assert!(blob_bytes(&corrupt, 0, &mut buffer).is_err());
 
         let mut lzma = osmpbfreader::fileformat::Blob::new();
         lzma.set_lzma_data(b"not decoded".to_vec());

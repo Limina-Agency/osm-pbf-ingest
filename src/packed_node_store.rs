@@ -242,6 +242,7 @@ fn read_bits(bytes: &[u8], bit: usize, width: u8) -> u64 {
 }
 
 /// A packed block's layout, read from its header.
+#[derive(Clone, Copy)]
 struct Block<'a> {
     bytes: &'a [u8],
     nodes: usize,
@@ -288,20 +289,22 @@ impl<'a> Block<'a> {
         )
     }
 
+    /// The bits at which node `index`'s latitude and longitude start.
     #[inline]
-    fn location(&self, index: usize) -> (i32, i32) {
+    fn location_bits(&self, index: usize) -> (usize, usize) {
         let lat_start = (self.nodes - 1) * usize::from(self.id_bits);
         let lon_start = lat_start + self.nodes * usize::from(self.lat_bits);
-        let lat = read_bits(
-            self.bytes,
+        (
             lat_start + index * usize::from(self.lat_bits),
-            self.lat_bits,
-        );
-        let lon = read_bits(
-            self.bytes,
             lon_start + index * usize::from(self.lon_bits),
-            self.lon_bits,
-        );
+        )
+    }
+
+    #[inline]
+    fn location(&self, index: usize) -> (i32, i32) {
+        let (lat, lon) = self.location_bits(index);
+        let lat = read_bits(self.bytes, lat, self.lat_bits);
+        let lon = read_bits(self.bytes, lon, self.lon_bits);
         (
             (i64::from(self.min_lat) + lat as i64) as i32,
             (i64::from(self.min_lon) + lon as i64) as i32,
@@ -321,43 +324,55 @@ impl<'a> Block<'a> {
     /// The index of the node `offset` IDs after the block's first, searched
     /// for among nodes `low..high` (from 1), whose offsets increase.
     #[inline]
-    fn search(&self, mut low: usize, mut high: usize, offset: u64) -> Option<usize> {
-        while low < high {
-            let middle = (low + high) / 2;
-            let found = self.id_offset(middle);
-            if found == offset {
-                return Some(middle);
-            }
-            if found < offset {
-                low = middle + 1;
-            } else {
-                high = middle;
-            }
+    fn search(&self, low: usize, high: usize, offset: u64) -> Option<usize> {
+        if low >= high {
+            return None;
         }
-        None
+        // The last node at or before the offset, or `low`. Which half it is in
+        // can't be predicted, so the steps select it without a branch, and
+        // there are as many for every offset.
+        let (mut base, mut nodes) = (low, high - low);
+        while nodes > 1 {
+            let half = nodes / 2;
+            let middle = base + half;
+            base = std::hint::select_unpredictable(self.id_offset(middle) <= offset, middle, base);
+            nodes -= half;
+        }
+        (self.id_offset(base) == offset).then_some(base)
     }
 
     /// [`find`](Self::find)'s index, given that node `near` lies `near_offset`
-    /// IDs after the first: a way's next node is often the next one stored,
-    /// which one read then answers.
+    /// IDs after the first. A way's next node is the one stored next about as
+    /// often as the one stored before, since editors number the nodes of a
+    /// new way in either direction, and often one a few further on: a read or
+    /// two then answers.
     #[inline]
     fn index_near(&self, offset: u64, near: usize, near_offset: u64) -> Option<usize> {
+        /// Nodes looked at one by one before searching the rest.
+        const STEPS: usize = 3;
         if offset > near_offset {
-            let next = near + 1;
-            if next >= self.nodes {
-                return None;
+            let end = (near + 1 + STEPS).min(self.nodes);
+            for index in near + 1..end {
+                let found = self.id_offset(index);
+                if found >= offset {
+                    return (found == offset).then_some(index);
+                }
             }
-            let found = self.id_offset(next);
-            if found >= offset {
-                return (found == offset).then_some(next);
-            }
-            self.search(next + 1, self.nodes, offset)
+            self.search(end, self.nodes, offset)
         } else if offset == near_offset {
             Some(near)
         } else if offset == 0 {
             Some(0)
         } else {
-            self.search(1, near, offset)
+            // Node 0, the first, was just ruled out, and `near` is after it.
+            let start = near.saturating_sub(STEPS).max(1);
+            for index in (start..near).rev() {
+                let found = self.id_offset(index);
+                if found <= offset {
+                    return (found == offset).then_some(index);
+                }
+            }
+            self.search(1, start, offset)
         }
     }
 }
@@ -365,22 +380,23 @@ impl<'a> Block<'a> {
 /// Asks for the cache lines of `bytes[from..to]`, a block a lookup will
 /// read soon.
 #[inline(always)]
-fn prefetch(bytes: &[u8], from: usize, to: usize) {
+fn prefetch_bytes(bytes: &[u8], from: usize, to: usize) {
+    for line in bytes[..to.min(bytes.len())][from..].chunks(64) {
+        prefetch(line);
+    }
+}
+
+/// Asks for the cache line `value` starts in.
+#[inline(always)]
+fn prefetch<T: ?Sized>(value: &T) {
     #[cfg(target_arch = "x86_64")]
-    {
-        let to = to.min(bytes.len());
-        let mut at = from;
-        while at < to {
-            // SAFETY: a prefetch only hints the cache; the pointer is in bounds.
-            unsafe {
-                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-                _mm_prefetch::<_MM_HINT_T0>(bytes.as_ptr().add(at).cast::<i8>());
-            }
-            at += 64;
-        }
+    // SAFETY: a prefetch only hints the cache, and a reference is in bounds.
+    unsafe {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        _mm_prefetch::<_MM_HINT_T0>(std::ptr::from_ref(value).cast::<i8>());
     }
     #[cfg(not(target_arch = "x86_64"))]
-    let _ = (bytes, from, to);
+    let _ = value;
 }
 
 fn unpack_block(bytes: &[u8], first: i64, records: &mut Vec<(i64, i32, i32)>) {
@@ -457,15 +473,23 @@ impl PackedNodeStore {
     /// before it.
     #[inline]
     fn block_of(&self, node_id: i64) -> Option<usize> {
-        let (low, high) = match usize::try_from(node_id >> self.bucket_shift) {
-            Ok(bucket) if node_id >= 0 && bucket + 1 < self.buckets.len() => (
+        let (low, high) = match self.bucket_of(node_id) {
+            Some(bucket) => (
                 self.buckets[bucket] as usize,
                 self.buckets[bucket + 1] as usize,
             ),
-            _ => (0, self.firsts.len()),
+            None => (0, self.firsts.len()),
         };
         let after = low + self.firsts[low..high].partition_point(|&first| first <= node_id);
         after.checked_sub(1)
+    }
+
+    /// The bucket `node_id` falls in, if any.
+    #[inline]
+    fn bucket_of(&self, node_id: i64) -> Option<usize> {
+        usize::try_from(node_id >> self.bucket_shift)
+            .ok()
+            .filter(|&bucket| node_id >= 0 && bucket + 1 < self.buckets.len())
     }
 
     /// Number of node locations held.
@@ -481,15 +505,36 @@ impl PackedNodeStore {
     pub fn get_many_decimicro(&self, node_ids: &[i64], out: &mut Vec<Option<(i32, i32)>>) {
         /// IDs between asking for a block and reading it.
         const AHEAD: usize = 16;
-        /// Bytes of a block asked for at most.
-        const FETCH_BYTES: usize = 1024;
+        /// Bytes of a block asked for at first: its header and node IDs, of
+        /// some 12 bits each. The locations, most of a block, are asked for
+        /// one by one, once a node is found.
+        const FETCH_BYTES: usize = 256;
         out.clear();
         out.reserve(node_ids.len());
         // The block of each ID, `u32::MAX` for none; consecutive IDs usually
         // share one, which the range test answers without a search.
         let mut blocks = Vec::with_capacity(node_ids.len());
         let (mut start, mut end, mut last) = (1i64, 0i64, u32::MAX);
-        for &id in node_ids {
+        for (position, &id) in node_ids.iter().enumerate() {
+            // The index itself is larger than the caches: each ID's bucket is
+            // asked for ahead, then the first of the blocks it names.
+            if let Some(&ahead) = node_ids.get(position + 2 * AHEAD)
+                && let Some(bucket) = self.bucket_of(ahead)
+            {
+                prefetch(&self.buckets[bucket]);
+            }
+            if let Some(&ahead) = node_ids.get(position + AHEAD)
+                && let Some(bucket) = self.bucket_of(ahead)
+            {
+                let (low, high) = (self.buckets[bucket], self.buckets[bucket + 1]);
+                // Where the search starts, and where it ends up without one.
+                if let Some(first) = self.firsts.get((low + (high - low) / 2) as usize) {
+                    prefetch(first);
+                }
+                if let Some(offset) = self.offsets.get(low.saturating_sub(1) as usize) {
+                    prefetch(offset);
+                }
+            }
             if !(start..=end).contains(&id) {
                 match self.block_of(id) {
                     Some(block) => {
@@ -509,6 +554,9 @@ impl PackedNodeStore {
         let mut current = (u32::MAX, Block::EMPTY, 0i64);
         let (mut near, mut near_offset) = (0usize, 0u64);
         let mut fetched = u32::MAX;
+        // The nodes found last, whose locations are on their way.
+        let mut found = [None::<(Block, usize)>; AHEAD];
+        let location = |node: Option<(Block, usize)>| node.map(|(block, i)| block.location(i));
         for (position, (&id, &block)) in node_ids.iter().zip(&blocks).enumerate() {
             if let Some(&ahead) = blocks.get(position + AHEAD)
                 && ahead != u32::MAX
@@ -516,15 +564,14 @@ impl PackedNodeStore {
             {
                 fetched = ahead;
                 let from = self.offsets[ahead as usize] as usize;
-                let to = self
-                    .offsets
-                    .get(ahead as usize + 1)
-                    .map_or(bytes.len(), |&next| next as usize)
-                    .min(from + FETCH_BYTES);
-                prefetch(bytes, from, to);
+                prefetch_bytes(bytes, from, from + FETCH_BYTES);
             }
+            let slot = &mut found[position % AHEAD];
+            if position >= AHEAD {
+                out.push(location(*slot));
+            }
+            *slot = None;
             if block == u32::MAX {
-                out.push(None);
                 continue;
             }
             if block != current.0 {
@@ -533,13 +580,16 @@ impl PackedNodeStore {
                 (near, near_offset) = (0, 0);
             }
             let offset = id.wrapping_sub(current.2) as u64;
-            match current.1.index_near(offset, near, near_offset) {
-                Some(index) => {
-                    (near, near_offset) = (index, offset);
-                    out.push(Some(current.1.location(index)));
-                }
-                None => out.push(None),
+            if let Some(index) = current.1.index_near(offset, near, near_offset) {
+                (near, near_offset) = (index, offset);
+                let (lat, lon) = current.1.location_bits(index);
+                prefetch(&current.1.bytes[lat / 8]);
+                prefetch(&current.1.bytes[lon / 8]);
+                *slot = Some((current.1, index));
             }
+        }
+        for position in out.len()..node_ids.len() {
+            out.push(location(found[position % AHEAD]));
         }
     }
 
@@ -804,7 +854,7 @@ impl PackedStoreBuilder {
                 // and nothing writes it after this.
                 let map = unsafe { Mmap::map(&file) }
                     .map_err(|error| format!("Failed to mmap {path:?}: {error}"))?;
-                crate::node_store::advise_random_access(&map);
+                crate::node_store::advise_lookups(std::iter::once(&map));
                 (PackedBytes::Disk(map), Some(dir))
             }
         };
