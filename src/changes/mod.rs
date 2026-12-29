@@ -70,7 +70,8 @@ pub use base::BaseIndex;
 pub use merge::{MergeOptions, MergeReport, merge_files, merge_files_with_progress};
 pub use split::{
     KdNode, MAX_SHARDS, ShardLayout, ShardReport, SplitCompression, SplitLayout, SplitOptions,
-    SplitReport, node_histogram, split_pbf, split_pbf_consuming, split_pbf_with_index,
+    SplitReport, node_histogram, split_pbf, split_pbf_consuming, split_pbf_consuming_with_index,
+    split_pbf_with_index,
 };
 
 use crate::RelationMemberType;

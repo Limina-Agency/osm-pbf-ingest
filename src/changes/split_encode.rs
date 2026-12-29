@@ -25,7 +25,7 @@ use rustc_hash::FxHashMap;
 use std::io::Write;
 
 #[inline]
-fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
+pub(crate) fn put_varint(buf: &mut Vec<u8>, mut value: u64) {
     while value >= 0x80 {
         buf.push(value as u8 | 0x80);
         value >>= 7;
@@ -40,7 +40,7 @@ fn varint_len(value: u64) -> usize {
 }
 
 #[inline]
-fn zigzag(value: i64) -> u64 {
+pub(crate) fn zigzag(value: i64) -> u64 {
     ((value << 1) ^ (value >> 63)) as u64
 }
 
@@ -557,23 +557,10 @@ pub(crate) fn read_block_into(
     let payload = super::base::payload(map, location)?;
     let blob = BlobView::decode_view(payload)
         .map_err(|error| format!("blob {}: {error}", location.index))?;
-    if let Some(BlobDataView::ZlibData(data)) = blob.data {
-        let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
-        if expected > 0 && expected <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize {
-            if out.len() < expected {
-                out.resize(expected, 0);
-            }
-            let wrote = DEFLATE
-                .with(|deflate| {
-                    deflate
-                        .borrow_mut()
-                        .zlib_decompress(data, &mut out[..expected])
-                })
-                .ok();
-            if wrote == Some(expected) {
-                return Ok(expected);
-            }
-        }
+    if let Some(BlobDataView::ZlibData(data)) = blob.data
+        && let Some(len) = crate::blob_index::inflate_declared(data, blob.raw_size, out)
+    {
+        return Ok(len);
     }
     let block = read_block(map, location, inflater)?;
     let len = block.len();
@@ -595,16 +582,13 @@ pub(crate) fn read_block(
     match blob.data {
         Some(BlobDataView::Raw(raw)) => Ok(raw.to_vec()),
         Some(BlobDataView::ZlibData(data)) => {
-            let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
-            if expected > 0
-                && expected <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize
-                && let Some(out) = inflate_declared(data, expected)
-            {
+            let mut out = Vec::new();
+            if crate::blob_index::inflate_declared(data, blob.raw_size, &mut out).is_some() {
                 return Ok(out);
             }
-            let mut out = Vec::with_capacity(
-                expected.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1,
-            );
+            out.clear();
+            let expected = usize::try_from(blob.raw_size.unwrap_or(0).max(0)).unwrap_or(0);
+            out.reserve(expected.min(crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize) + 1);
             inflater.reset(true);
             loop {
                 let (read, wrote) = (inflater.total_in(), inflater.total_out());
@@ -631,23 +615,6 @@ pub(crate) fn read_block(
             location.payload_offset
         )),
     }
-}
-
-thread_local! {
-    static DEFLATE: std::cell::RefCell<libdeflater::Decompressor> =
-        std::cell::RefCell::new(libdeflater::Decompressor::new());
-}
-
-/// Inflates a zlib stream whose inflated size the blob declares, in one
-/// call. `None` when the stream doesn't inflate to exactly that size (a
-/// wrong `raw_size`, or a corrupt stream), for the streaming inflater to
-/// handle or report.
-fn inflate_declared(data: &[u8], expected: usize) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; expected];
-    let wrote = DEFLATE
-        .with(|deflate| deflate.borrow_mut().zlib_decompress(data, &mut out))
-        .ok()?;
-    (wrote == expected).then_some(out)
 }
 
 /// A blob's block, or word that it holds only ways.
@@ -734,12 +701,11 @@ pub(crate) fn read_block_unless_only_ways(
     }
     // The rest of the block: inflated again from the start in one call,
     // which takes less than streaming on from the few KiB looked at.
-    if !ended
-        && declared > 0
-        && declared <= crate::blob_index::MAX_BLOB_PAYLOAD_BYTES as usize
-        && let Some(block) = inflate_declared(data, declared)
-    {
-        return Ok(Peeked::Block(block));
+    if !ended {
+        let mut block = Vec::new();
+        if crate::blob_index::inflate_declared(data, blob.raw_size, &mut block).is_some() {
+            return Ok(Peeked::Block(block));
+        }
     }
     while !ended {
         let need = out.capacity() + 1;

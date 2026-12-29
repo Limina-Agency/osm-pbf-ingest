@@ -1,0 +1,45 @@
+name: Rerun jobs without a runner
+
+# GitHub cancels a job that no runner picked up within about 15 minutes, which
+# happens to macOS jobs when its macOS runners are busy, and the run then
+# counts as failed although nothing in it did. This starts such jobs again, up
+# to four times. A run in which any job really failed is left alone.
+#
+# It runs from the default branch and checks out nothing.
+on:
+  workflow_run:
+    workflows: [CI, Nightly]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      RUN: ${{ github.event.workflow_run.id }}
+    steps:
+      - run: |
+          jobs=$(gh api "repos/$REPO/actions/runs/$RUN/jobs?per_page=100" --jq \
+            '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.id) \(.conclusion)"')
+          if [ -z "$jobs" ]; then
+            echo "No job to run again."
+            exit 0
+          fi
+          while read -r id conclusion; do
+            # A job someone cancelled has no such annotation.
+            if [ "$conclusion" != cancelled ] ||
+              ! gh api "repos/$REPO/check-runs/$id/annotations" --jq '.[].message' |
+                grep -q 'not acquired by Runner'; then
+              echo "Job $id ended as $conclusion for another reason: leaving the run alone."
+              exit 0
+            fi
+            echo "Job $id got no runner."
+          done <<< "$jobs"
+          gh api -X POST "repos/$REPO/actions/runs/$RUN/rerun-failed-jobs"
